@@ -24,14 +24,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gd_to_sg"
-version = "0.1.0"
-dependencies = [
- "csv",
- "serde",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -85,6 +77,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "sg_to_gd"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "serde",
 ]
 
 [[package]]

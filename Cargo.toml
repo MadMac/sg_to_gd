@@ -1,5 +1,5 @@
 [package]
-name = "gd_to_sg"
+name = "sg_to_gd"
 version = "0.1.0"
 edition = "2024"
 
