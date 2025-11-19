@@ -1,4 +1,6 @@
+use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
+use std::env;
 use std::fs;
 use std::fs::File;
 use std::path::Path;
@@ -68,10 +70,17 @@ fn check_if_exists_already(gd_rows: Vec<GoodreadsRow>, isbn: &str) -> bool {
 }
 
 fn main() {
-    let goodreads_contents = fs::read_to_string("goodreads.csv")
-        .expect("Should have been able to read the goodreads file");
-    let storygraph_contents = fs::read_to_string("storygraph.csv")
-        .expect("Should have been able to read the storygraph file");
+    let args: Vec<String> = env::args().collect();
+
+    if args.len() < 3 {
+        println!("Usage: sg_to_gd <input_file> <output_file>");
+        return;
+    }
+
+    let goodreads_contents =
+        fs::read_to_string(&args[1]).expect("Should have been able to read the goodreads file");
+    let storygraph_contents =
+        fs::read_to_string(&args[2]).expect("Should have been able to read the storygraph file");
 
     let cleaned_goodreads_rows = get_goodreads_rows(&goodreads_contents);
     let cleaned_storygraph_rows = get_storygraph_rows(&storygraph_contents);
@@ -94,7 +103,10 @@ fn main() {
 
     // println!("{:?}", export_rows);
 
-    let file_path = Path::new("export.csv");
+    let today = Local::now().date_naive();
+    let formatted_date = today.format("%Y-%m-%d").to_string();
+    let filename = format!("export_{}.csv", formatted_date);
+    let file_path = Path::new(&filename);
 
     if file_path.exists() {
         panic!("The file {} already exists.", file_path.display());
