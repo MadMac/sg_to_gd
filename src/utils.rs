@@ -1,10 +1,16 @@
 use chrono::Local;
+use fuzzy_matcher::skim::SkimMatcherV2;
+use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Deserializer};
 use std::fs::File;
 use std::path::Path;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct GoodreadsRow {
+    #[serde(rename = "Title", default)]
+    pub title: Option<String>,
+    #[serde(rename = "Author", default)]
+    pub author: Option<String>,
     #[serde(rename = "ISBN", deserialize_with = "clean_isbn_from_str", default)]
     pub isbn: String,
     #[serde(rename = "ISBN13", deserialize_with = "clean_isbn_from_str", default)]
@@ -32,9 +38,24 @@ pub struct ExportRow {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct FuzzyMatch {
+    pub storygraph_index: usize,
+    pub goodreads_index: usize,
+    pub similarity_score: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DuplicateResolution {
+    KeepBoth,
+    SkipStorygraph,
+}
+
 impl Default for GoodreadsRow {
     fn default() -> Self {
         GoodreadsRow {
+            title: None,
+            author: None,
             isbn: String::new(),
             isbn13: String::new(),
         }
@@ -101,6 +122,48 @@ pub fn check_if_exists_already(gd_rows: &[GoodreadsRow], isbn: &str) -> bool {
     gd_rows
         .iter()
         .any(|row| row.isbn == isbn || row.isbn13 == isbn)
+}
+
+pub fn find_fuzzy_matches(
+    gd_rows: &[GoodreadsRow],
+    sg_rows: &[StorygraphRow],
+    threshold: i64,
+) -> Vec<FuzzyMatch> {
+    let mut matches = Vec::new();
+    let matcher = SkimMatcherV2::default();
+
+    for (sg_idx, sg_row) in sg_rows.iter().enumerate() {
+        let sg_title = sg_row.title.as_deref().unwrap_or("");
+        
+        if sg_title.is_empty() {
+            continue;
+        }
+        
+        if check_if_exists_already(gd_rows, &sg_row.isbn) {
+            continue;
+        }
+        
+        for (gd_idx, gd_row) in gd_rows.iter().enumerate() {
+            let gd_title = gd_row.title.as_deref().unwrap_or("");
+            
+            if gd_title.is_empty() {
+                continue;
+            }
+            
+            if let Some(score) = matcher.fuzzy_match(gd_title, sg_title) {
+                if score >= threshold {
+                    matches.push(FuzzyMatch {
+                        storygraph_index: sg_idx,
+                        goodreads_index: gd_idx,
+                        similarity_score: score as f32 / 100.0,
+                    });
+                }
+            }
+        }
+    }
+
+    matches.sort_by(|a, b| b.similarity_score.partial_cmp(&a.similarity_score).unwrap());
+    matches
 }
 
 pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {

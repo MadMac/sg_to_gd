@@ -1,4 +1,5 @@
-use crate::utils::{ExportRow, GoodreadsRow, StorygraphRow, get_csv_files_in_directory, find_missing_books, generate_output_filename, get_goodreads_rows, get_storygraph_rows, save_export};
+use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, StorygraphRow, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_fuzzy_matches, generate_output_filename, get_goodreads_rows, get_storygraph_rows, save_export};
+use std::collections::HashMap;
 use ratatui::widgets::ListState;
 use std::fs;
 
@@ -15,6 +16,7 @@ pub enum AppStatus {
 pub enum Screen {
     FileSelection,
     Results,
+    DuplicateReview,
     Error,
 }
 
@@ -46,6 +48,11 @@ pub struct App {
     pub export_rows: Vec<ExportRow>,
     pub output_file: Option<String>,
     pub results_list_state: ListState,
+    
+    // Duplicate review
+    pub fuzzy_matches: Vec<FuzzyMatch>,
+    pub current_match_index: usize,
+    pub resolutions: HashMap<usize, DuplicateResolution>,
 }
 
 impl Default for App {
@@ -72,6 +79,9 @@ impl Default for App {
             export_rows: Vec::new(),
             output_file: None,
             results_list_state,
+            fuzzy_matches: Vec::new(),
+            current_match_index: 0,
+            resolutions: HashMap::new(),
         }
     }
 }
@@ -180,12 +190,20 @@ impl App {
         self.storygraph_rows = get_storygraph_rows(&storygraph_contents);
         self.progress = 75;
         
-        self.export_rows = find_missing_books(self.goodreads_rows.clone(), self.storygraph_rows.clone());
+        self.fuzzy_matches = find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 8500);
         
-        self.output_file = Some(generate_output_filename());
         self.progress = 100;
-        self.status = AppStatus::Complete;
-        self.screen = Screen::Results;
+        
+        if !self.fuzzy_matches.is_empty() {
+            self.current_match_index = 0;
+            self.status = AppStatus::Complete;
+            self.screen = Screen::DuplicateReview;
+        } else {
+            self.export_rows = find_missing_books(self.goodreads_rows.clone(), self.storygraph_rows.clone());
+            self.output_file = Some(generate_output_filename());
+            self.status = AppStatus::Complete;
+            self.screen = Screen::Results;
+        }
         
         Ok(())
     }
@@ -217,6 +235,77 @@ impl App {
         self.screen = Screen::FileSelection;
         self.status = AppStatus::Idle;
         self.progress = 0;
+    }
+    
+    pub fn next_match(&mut self) {
+        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+            self.current_match_index += 1;
+        }
+    }
+    
+    pub fn previous_match(&mut self) {
+        if self.current_match_index > 0 {
+            self.current_match_index -= 1;
+        }
+    }
+    
+    pub fn set_resolution(&mut self, resolution: DuplicateResolution) {
+        self.resolutions.insert(self.current_match_index, resolution);
+    }
+    
+    pub fn accept_current(&mut self) {
+        self.set_resolution(DuplicateResolution::KeepBoth);
+        self.next_match();
+    }
+    
+    pub fn skip_current(&mut self) {
+        self.set_resolution(DuplicateResolution::SkipStorygraph);
+        self.next_match();
+    }
+    
+    pub fn accept_all(&mut self) {
+        for i in 0..self.fuzzy_matches.len() {
+            self.resolutions.insert(i, DuplicateResolution::KeepBoth);
+        }
+    }
+    
+    pub fn skip_all(&mut self) {
+        for i in 0..self.fuzzy_matches.len() {
+            self.resolutions.insert(i, DuplicateResolution::SkipStorygraph);
+        }
+    }
+    
+    pub fn apply_resolutions_and_continue(&mut self) {
+        let mut sg_indices_to_skip: Vec<usize> = Vec::new();
+        
+        for (match_idx, fuzzy_match) in self.fuzzy_matches.iter().enumerate() {
+            if let Some(resolution) = self.resolutions.get(&match_idx) {
+                match resolution {
+                    DuplicateResolution::SkipStorygraph => {
+                        sg_indices_to_skip.push(fuzzy_match.storygraph_index);
+                    }
+                    DuplicateResolution::KeepBoth => {
+                        // Keep the book
+                    }
+                }
+            } else {
+                sg_indices_to_skip.push(fuzzy_match.storygraph_index);
+            }
+        }
+        
+        let mut filtered_sg_rows = Vec::new();
+        for (idx, sg_row) in self.storygraph_rows.iter().enumerate() {
+            if !sg_indices_to_skip.contains(&idx) {
+                filtered_sg_rows.push(sg_row.clone());
+            }
+        }
+        
+        self.export_rows = find_missing_books(self.goodreads_rows.clone(), filtered_sg_rows);
+        self.output_file = Some(generate_output_filename());
+        self.screen = Screen::Results;
+        self.fuzzy_matches.clear();
+        self.resolutions.clear();
+        self.current_match_index = 0;
     }
     
     pub fn get_selected_goodreads_file(&self) -> Option<&str> {

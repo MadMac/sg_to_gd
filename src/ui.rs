@@ -24,6 +24,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     match app.screen {
         Screen::FileSelection => draw_file_selection(f, app, layout[0]),
         Screen::Results => draw_results(f, app, layout[0]),
+        Screen::DuplicateReview => draw_duplicate_review(f, app, layout[0]),
         Screen::Error => draw_error(f, app, layout[0]),
     }
     
@@ -235,6 +236,101 @@ fn draw_book_list(f: &mut Frame, app: &App, area: Rect) {
     f.render_stateful_widget(list, inner, &mut app.results_list_state.clone());
 }
 
+fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" Review Potential Duplicates ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Yellow));
+    
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+    
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(0)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(10),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    
+    let total_matches = app.fuzzy_matches.len();
+    let current_idx = app.current_match_index;
+    
+    if total_matches == 0 {
+        let no_matches = Paragraph::new("No fuzzy matches found")
+            .style(Style::new().fg(Color::Green))
+            .alignment(Alignment::Center);
+        f.render_widget(no_matches, vertical[0]);
+        return;
+    }
+    
+    let current_match = &app.fuzzy_matches[current_idx];
+    let sg_row = &app.storygraph_rows[current_match.storygraph_index];
+    let gd_row = &app.goodreads_rows[current_match.goodreads_index];
+    
+    let sg_title = sg_row.title.as_deref().unwrap_or("Unknown Title");
+    let sg_author = sg_row.author.as_deref().unwrap_or("Unknown Author");
+    let gd_title = gd_row.title.as_deref().unwrap_or("Unknown Title");
+    let gd_author = gd_row.author.as_deref().unwrap_or("Unknown Author");
+    let similarity_percent = (current_match.similarity_score * 100.0) as usize;
+    
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .margin(0)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(vertical[1]);
+    
+    let mut sg_content = Vec::new();
+    sg_content.push(Line::from(Span::raw("Storygraph Book").fg(Color::Cyan).bold()));
+    sg_content.push(Line::from(Span::raw("")));
+    sg_content.push(Line::from(Span::raw(format!("Title:   {}", sg_title)).fg(Color::White)));
+    sg_content.push(Line::from(Span::raw(format!("Author:  {}", sg_author)).fg(Color::Yellow)));
+    sg_content.push(Line::from(Span::raw(format!("ISBN:    {}", sg_row.isbn)).fg(Color::Green)));
+    
+    let sg_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Cyan));
+    let sg_inner = columns[0].inner(Margin::new(1, 1));
+    f.render_widget(sg_block, columns[0]);
+    let sg_para = Paragraph::new(sg_content);
+    f.render_widget(sg_para, sg_inner);
+    
+    let mut gd_content = Vec::new();
+    gd_content.push(Line::from(Span::raw("Goodreads Book").fg(Color::Magenta).bold()));
+    gd_content.push(Line::from(Span::raw("")));
+    gd_content.push(Line::from(Span::raw(format!("Title:   {}", gd_title)).fg(Color::White)));
+    gd_content.push(Line::from(Span::raw(format!("Author:  {}", gd_author)).fg(Color::Yellow)));
+    gd_content.push(Line::from(Span::raw(format!("ISBN:    {}", gd_row.isbn)).fg(Color::Green)));
+    if !gd_row.isbn13.is_empty() {
+        gd_content.push(Line::from(Span::raw(format!("ISBN13:  {}", gd_row.isbn13)).fg(Color::Green)));
+    }
+    
+    let gd_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Magenta));
+    let gd_inner = columns[1].inner(Margin::new(1, 1));
+    f.render_widget(gd_block, columns[1]);
+    let gd_para = Paragraph::new(gd_content);
+    f.render_widget(gd_para, gd_inner);
+    
+    let similarity_text = Paragraph::new(format!("Similarity: {}%", similarity_percent))
+        .style(Style::new().fg(Color::Yellow).bold())
+        .alignment(Alignment::Center);
+    f.render_widget(similarity_text, vertical[0]);
+    
+    let progress_text = Paragraph::new(format!(
+        "Match {} of {} | {:>2}%",
+        current_idx + 1,
+        total_matches,
+        ((current_idx + 1) as f32 / total_matches as f32 * 100.0) as usize
+    ))
+    .style(Style::new().fg(Color::Gray))
+    .alignment(Alignment::Center);
+    f.render_widget(progress_text, vertical[2]);
+}
+
 fn draw_error(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .title("Error")
@@ -281,6 +377,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let key_hints = match app.screen {
         Screen::FileSelection => "Tab: Switch | Enter: Select | p: Process | q: Quit",
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit",
+        Screen::DuplicateReview => "↑/↓: Navigate | y: Keep | n: Skip | a: Accept All | s: Skip All | c: Continue",
         Screen::Error => "Press any key to continue",
     };
     

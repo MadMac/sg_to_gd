@@ -23,14 +23,6 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 }
             }
         }
-        KeyCode::Char('s') => {
-            if app.screen == Screen::Results {
-                match app.save_results() {
-                    Ok(_) => {}
-                    Err(e) => app.set_error(e),
-                }
-            }
-        }
         KeyCode::Char('b') => {
             if app.screen == Screen::Results {
                 app.go_back();
@@ -47,16 +39,27 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 Screen::Results => {
                     app.toggle_book_selection();
                 }
+                Screen::DuplicateReview => {
+                    app.accept_current();
+                }
                 Screen::Error => {
                     app.clear_error();
                 }
             }
         }
         KeyCode::Down => {
-            app.move_selection_down();
+            match app.screen {
+                Screen::FileSelection | Screen::Results => app.move_selection_down(),
+                Screen::DuplicateReview => app.next_match(),
+                _ => {}
+            }
         }
         KeyCode::Up => {
-            app.move_selection_up();
+            match app.screen {
+                Screen::FileSelection | Screen::Results => app.move_selection_up(),
+                Screen::DuplicateReview => app.previous_match(),
+                _ => {}
+            }
         }
         KeyCode::Tab => {
             if app.screen == Screen::FileSelection {
@@ -66,6 +69,38 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         KeyCode::Char(' ') => {
             if app.screen == Screen::Results {
                 app.toggle_book_selection();
+            }
+        }
+        KeyCode::Char('y') => {
+            if app.screen == Screen::DuplicateReview {
+                app.accept_current();
+            }
+        }
+        KeyCode::Char('n') => {
+            if app.screen == Screen::DuplicateReview {
+                app.skip_current();
+            }
+        }
+        KeyCode::Char('a') => {
+            if app.screen == Screen::DuplicateReview {
+                app.accept_all();
+            }
+        }
+        KeyCode::Char('s') => {
+            match app.screen {
+                Screen::DuplicateReview => app.skip_all(),
+                Screen::Results => {
+                    match app.save_results() {
+                        Ok(_) => {}
+                        Err(e) => app.set_error(e),
+                    }
+                }
+                _ => {}
+            }
+        }
+        KeyCode::Char('c') => {
+            if app.screen == Screen::DuplicateReview {
+                app.apply_resolutions_and_continue();
             }
         }
         _ => {}
