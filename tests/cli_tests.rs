@@ -1,5 +1,4 @@
 use assert_cmd::Command;
-use std::fs;
 
 fn get_binary() -> Command {
     Command::cargo_bin("sg_to_gd").expect("Failed to build binary")
