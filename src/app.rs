@@ -190,7 +190,7 @@ impl App {
         self.storygraph_rows = get_storygraph_rows(&storygraph_contents);
         self.progress = 75;
         
-        self.fuzzy_matches = find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 8500);
+        self.fuzzy_matches = find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 200);
         
         self.progress = 100;
         
@@ -255,12 +255,22 @@ impl App {
     
     pub fn accept_current(&mut self) {
         self.set_resolution(DuplicateResolution::KeepBoth);
-        self.next_match();
+        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+            self.next_match();
+        } else {
+            // If this was the last match, automatically continue
+            self.apply_resolutions_and_continue();
+        }
     }
     
     pub fn skip_current(&mut self) {
         self.set_resolution(DuplicateResolution::SkipStorygraph);
-        self.next_match();
+        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+            self.next_match();
+        } else {
+            // If this was the last match, automatically continue
+            self.apply_resolutions_and_continue();
+        }
     }
     
     pub fn accept_all(&mut self) {

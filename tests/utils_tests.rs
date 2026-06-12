@@ -301,6 +301,118 @@ fn test_find_missing_books_preserves_metadata() {
 }
 
 // ============================================================================
+// Book Already Exists Tests
+// ============================================================================
+
+#[test]
+fn test_book_already_exists_in_goodreads_by_isbn() {
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1234567890".to_string(),
+            isbn13: "9781234567890".to_string(),
+        }
+    ];
+    let sg_row = StorygraphRow {
+        isbn: "1234567890".to_string(),
+        read_status: "to-read".to_string(),
+        title: Some("Different Title".to_string()),
+        author: Some("Different Author".to_string()),
+    };
+    
+    assert!(book_already_exists_in_goodreads(&gd_rows, &sg_row));
+}
+
+#[test]
+fn test_book_already_exists_in_goodreads_by_isbn13() {
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "".to_string(),
+            isbn13: "9781234567890".to_string(),
+        }
+    ];
+    let sg_row = StorygraphRow {
+        isbn: "9781234567890".to_string(),
+        read_status: "to-read".to_string(),
+        title: Some("Different Title".to_string()),
+        author: Some("Different Author".to_string()),
+    };
+    
+    assert!(book_already_exists_in_goodreads(&gd_rows, &sg_row));
+}
+
+#[test]
+fn test_book_already_exists_in_goodreads_by_title() {
+    // Test that books with the same title but different ISBNs are considered duplicates
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some("Tuntematon Kimi Räikkönen".to_string()),
+            author: Some("Kari Hotakainen".to_string()),
+            isbn: "9522345385".to_string(),
+            isbn13: "9789522345387".to_string(),
+        }
+    ];
+    let sg_row = StorygraphRow {
+        isbn: "9789522346254".to_string(),
+        read_status: "to-read".to_string(),
+        title: Some("Tuntematon Kimi Räikkönen".to_string()),
+        author: Some("Kari Hotakainen".to_string()),
+    };
+    
+    // Should detect as duplicate even though ISBNs are different
+    assert!(book_already_exists_in_goodreads(&gd_rows, &sg_row));
+}
+
+#[test]
+fn test_book_already_exists_in_goodreads_different_titles() {
+    // Test that books with different titles are NOT considered duplicates
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: "".to_string(),
+        }
+    ];
+    let sg_row = StorygraphRow {
+        isbn: "9999999999".to_string(),
+        read_status: "to-read".to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+    };
+    
+    assert!(!book_already_exists_in_goodreads(&gd_rows, &sg_row));
+}
+
+#[test]
+fn test_find_missing_books_excludes_by_title() {
+    // Test that find_missing_books excludes books with matching titles but different ISBNs
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some("Tuntematon Kimi Räikkönen".to_string()),
+            author: Some("Kari Hotakainen".to_string()),
+            isbn: "9522345385".to_string(),
+            isbn13: "9789522345387".to_string(),
+        }
+    ];
+    let sg_rows = vec![
+        StorygraphRow {
+            isbn: "9789522346254".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Tuntematon Kimi Räikkönen".to_string()),
+            author: Some("Kari Hotakainen".to_string()),
+        }
+    ];
+    
+    let missing = find_missing_books(gd_rows, sg_rows);
+    // Should be excluded because title matches even though ISBN is different
+    assert_eq!(missing.len(), 0);
+}
+
+// ============================================================================
 // Fuzzy Matching Tests
 // ============================================================================
 

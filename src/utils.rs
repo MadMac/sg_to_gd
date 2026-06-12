@@ -124,6 +124,41 @@ pub fn check_if_exists_already(gd_rows: &[GoodreadsRow], isbn: &str) -> bool {
         .any(|row| row.isbn == isbn || row.isbn13 == isbn)
 }
 
+/// Check if a Storygraph book already exists in Goodreads by ISBN or by title similarity
+pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &StorygraphRow) -> bool {
+    // First check by ISBN
+    if check_if_exists_already(gd_rows, &sg_row.isbn) {
+        return true;
+    }
+    
+    // Then check by title similarity
+    let sg_title = sg_row.title.as_deref().unwrap_or("");
+    if sg_title.is_empty() {
+        return false;
+    }
+    
+    let matcher = SkimMatcherV2::default();
+    for gd_row in gd_rows {
+        let gd_title = gd_row.title.as_deref().unwrap_or("");
+        if gd_title.is_empty() {
+            continue;
+        }
+        
+        // Use fuzzy matching to check if titles are similar
+        if let Some(score) = matcher.fuzzy_match(gd_title, sg_title) {
+            // High threshold - essentially exact match for practical purposes
+            // This catches books with the same title but different ISBNs
+            // The fuzzy matcher returns scores typically in the range of 0-1000+
+            // Using 400 as threshold to catch most exact matches
+            if score >= 400 {
+                return true;
+            }
+        }
+    }
+    
+    false
+}
+
 pub fn find_fuzzy_matches(
     gd_rows: &[GoodreadsRow],
     sg_rows: &[StorygraphRow],
@@ -170,7 +205,8 @@ pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow
     let mut export_rows = Vec::new();
     
     for sg_row in sg_rows {
-        if check_if_exists_already(&gd_rows, &sg_row.isbn) {
+        // Check if book already exists in Goodreads by ISBN or title
+        if book_already_exists_in_goodreads(&gd_rows, &sg_row) {
             continue;
         }
         
