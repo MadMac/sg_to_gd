@@ -1,0 +1,412 @@
+use sg_to_gd::app::*;
+use sg_to_gd::handler::*;
+use crossterm::event::KeyCode;
+use sg_to_gd::utils::*;
+
+// ============================================================================
+// Helper function to create a fresh app for each test
+// ============================================================================
+
+fn create_test_app() -> App {
+    App::new()
+}
+
+// ============================================================================
+// ESC Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_esc_quits_from_file_selection() {
+    let mut app = create_test_app();
+    handle_key(&mut app, KeyCode::Esc);
+    assert!(!app.running);
+}
+
+#[test]
+fn test_handle_key_esc_goes_back_from_results() {
+    let mut app = create_test_app();
+    app.screen = Screen::Results;
+    handle_key(&mut app, KeyCode::Esc);
+    assert!(app.running);
+    assert_eq!(app.screen, Screen::FileSelection);
+}
+
+#[test]
+fn test_handle_key_esc_clears_error() {
+    let mut app = create_test_app();
+    app.set_error("Test error".to_string());
+    assert_eq!(app.screen, Screen::Error);
+    
+    handle_key(&mut app, KeyCode::Esc);
+    assert_eq!(app.screen, Screen::FileSelection);
+    assert_eq!(app.status, AppStatus::Idle);
+}
+
+// ============================================================================
+// Q Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_q_quits() {
+    let mut app = create_test_app();
+    handle_key(&mut app, KeyCode::Char('q'));
+    assert!(!app.running);
+}
+
+#[test]
+fn test_handle_key_q_quits_from_results() {
+    let mut app = create_test_app();
+    app.screen = Screen::Results;
+    handle_key(&mut app, KeyCode::Char('q'));
+    assert!(!app.running);
+}
+
+// ============================================================================
+// P Key Tests (Process Files)
+// ============================================================================
+
+#[test]
+fn test_handle_key_p_processes_files() {
+    let mut app = create_test_app();
+    app.csv_files = vec!["goodreads.csv".to_string(), "storygraph.csv".to_string()];
+    app.goodreads_file = Some("goodreads.csv".to_string());
+    app.storygraph_file = Some("storygraph.csv".to_string());
+    app.screen = Screen::FileSelection;
+    
+    // Create temp files for testing
+    let _ = std::fs::write("goodreads.csv", "Title,Author,ISBN,ISBN13\nBook,Author,123,");
+    let _ = std::fs::write("storygraph.csv", "ISBN/UID,Title,Author,Read Status\n456,New Book,New Author,to-read");
+    
+    handle_key(&mut app, KeyCode::Char('p'));
+    
+    // Clean up
+    let _ = std::fs::remove_file("goodreads.csv");
+    let _ = std::fs::remove_file("storygraph.csv");
+    
+    // Should have processed files
+    // Either went to Results or DuplicateReview screen
+    assert!(app.screen == Screen::Results || app.screen == Screen::DuplicateReview);
+}
+
+// ============================================================================
+// B Key Tests (Go Back)
+// ============================================================================
+
+#[test]
+fn test_handle_key_b_goes_back_from_results() {
+    let mut app = create_test_app();
+    app.screen = Screen::Results;
+    handle_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.screen, Screen::FileSelection);
+}
+
+#[test]
+fn test_handle_key_b_no_effect_from_file_selection() {
+    let mut app = create_test_app();
+    app.screen = Screen::FileSelection;
+    handle_key(&mut app, KeyCode::Char('b'));
+    // Should still be on FileSelection (no change)
+    assert_eq!(app.screen, Screen::FileSelection);
+}
+
+// ============================================================================
+// Enter Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_enter_selects_file() {
+    let mut app = create_test_app();
+    app.csv_files = vec!["file1.csv".to_string(), "file2.csv".to_string()];
+    app.file_list_state.select(Some(0));
+    app.active_selection = ActiveSelection::GoodreadsFile;
+    app.screen = Screen::FileSelection;
+    
+    handle_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.goodreads_file, Some("file1.csv".to_string()));
+}
+
+#[test]
+fn test_handle_key_enter_toggles_book() {
+    let mut app = create_test_app();
+    app.export_rows = vec![
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+    ];
+    app.results_list_state.select(Some(0));
+    app.screen = Screen::Results;
+    
+    assert!(app.export_rows[0].selected);
+    handle_key(&mut app, KeyCode::Enter);
+    assert!(!app.export_rows[0].selected);
+}
+
+#[test]
+fn test_handle_key_enter_accepts_match() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.current_match_index = 0;
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    assert_eq!(app.current_match_index, 1);
+}
+
+#[test]
+fn test_handle_key_enter_clears_error() {
+    let mut app = create_test_app();
+    app.set_error("Test error".to_string());
+    assert_eq!(app.screen, Screen::Error);
+    
+    handle_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::FileSelection);
+    assert_eq!(app.status, AppStatus::Idle);
+}
+
+// ============================================================================
+// Down Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_down_file_selection() {
+    let mut app = create_test_app();
+    app.csv_files = vec!["file1.csv".to_string(), "file2.csv".to_string()];
+    app.file_list_state.select(Some(0));
+    app.screen = Screen::FileSelection;
+    
+    handle_key(&mut app, KeyCode::Down);
+    assert_eq!(app.file_list_state.selected(), Some(1));
+}
+
+#[test]
+fn test_handle_key_down_results() {
+    let mut app = create_test_app();
+    app.export_rows = vec![
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+    ];
+    app.results_list_state.select(Some(0));
+    app.screen = Screen::Results;
+    
+    handle_key(&mut app, KeyCode::Down);
+    assert_eq!(app.results_list_state.selected(), Some(1));
+}
+
+#[test]
+fn test_handle_key_down_duplicate_review() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.current_match_index = 0;
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Down);
+    assert_eq!(app.current_match_index, 1);
+}
+
+// ============================================================================
+// Up Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_up_file_selection() {
+    let mut app = create_test_app();
+    app.csv_files = vec!["file1.csv".to_string(), "file2.csv".to_string()];
+    app.file_list_state.select(Some(1));
+    app.screen = Screen::FileSelection;
+    
+    handle_key(&mut app, KeyCode::Up);
+    assert_eq!(app.file_list_state.selected(), Some(0));
+}
+
+#[test]
+fn test_handle_key_up_results() {
+    let mut app = create_test_app();
+    app.export_rows = vec![
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+    ];
+    app.results_list_state.select(Some(1));
+    app.screen = Screen::Results;
+    
+    handle_key(&mut app, KeyCode::Up);
+    assert_eq!(app.results_list_state.selected(), Some(0));
+}
+
+#[test]
+fn test_handle_key_up_duplicate_review() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.current_match_index = 1;
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Up);
+    assert_eq!(app.current_match_index, 0);
+}
+
+// ============================================================================
+// Tab Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_tab_switches_selection() {
+    let mut app = create_test_app();
+    app.active_selection = ActiveSelection::GoodreadsFile;
+    app.screen = Screen::FileSelection;
+    
+    handle_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
+    
+    handle_key(&mut app, KeyCode::Tab);
+    assert_eq!(app.active_selection, ActiveSelection::GoodreadsFile);
+}
+
+// ============================================================================
+// Space Key Tests
+// ============================================================================
+
+#[test]
+fn test_handle_key_space_toggles_book() {
+    let mut app = create_test_app();
+    app.export_rows = vec![
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+    ];
+    app.results_list_state.select(Some(0));
+    app.screen = Screen::Results;
+    
+    assert!(app.export_rows[0].selected);
+    handle_key(&mut app, KeyCode::Char(' '));
+    assert!(!app.export_rows[0].selected);
+}
+
+#[test]
+fn test_handle_key_space_no_effect_outside_results() {
+    let mut app = create_test_app();
+    app.screen = Screen::FileSelection;
+    handle_key(&mut app, KeyCode::Char(' '));
+    // No change should occur
+    assert_eq!(app.screen, Screen::FileSelection);
+}
+
+// ============================================================================
+// Y Key Tests (Accept Match)
+// ============================================================================
+
+#[test]
+fn test_handle_key_y_accepts_match() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.current_match_index = 0;
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    assert_eq!(app.current_match_index, 1); // Moves to next
+}
+
+// ============================================================================
+// N Key Tests (Skip Match)
+// ============================================================================
+
+#[test]
+fn test_handle_key_n_skips_match() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.current_match_index = 0;
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.current_match_index, 1); // Moves to next
+}
+
+// ============================================================================
+// A Key Tests (Accept All)
+// ============================================================================
+
+#[test]
+fn test_handle_key_a_accepts_all() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Char('a'));
+    assert_eq!(app.resolutions.len(), 2);
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    assert_eq!(app.resolutions.get(&1), Some(&DuplicateResolution::KeepBoth));
+}
+
+// ============================================================================
+// S Key Tests (Skip All / Save Results)
+// ============================================================================
+
+#[test]
+fn test_handle_key_s_skips_all_duplicate_review() {
+    let mut app = create_test_app();
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+    ];
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Char('s'));
+    assert_eq!(app.resolutions.len(), 2);
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.resolutions.get(&1), Some(&DuplicateResolution::SkipStorygraph));
+}
+
+// ============================================================================
+// C Key Tests (Apply Resolutions)
+// ============================================================================
+
+#[test]
+fn test_handle_key_c_applies_resolutions() {
+    let mut app = create_test_app();
+    
+    // Set up for duplicate review
+    app.goodreads_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: "".to_string(),
+        }
+    ];
+    
+    app.storygraph_rows = vec![
+        StorygraphRow {
+            isbn: "2222222222".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Two".to_string()),
+            author: Some("Author Two".to_string()),
+        }
+    ];
+    
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+    ];
+    
+    app.resolutions.insert(0, DuplicateResolution::KeepBoth);
+    app.screen = Screen::DuplicateReview;
+    
+    handle_key(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.screen, Screen::Results);
+    assert!(app.fuzzy_matches.is_empty());
+    assert!(app.resolutions.is_empty());
+}
