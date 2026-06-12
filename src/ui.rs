@@ -41,12 +41,33 @@ fn draw_file_selection(f: &mut Frame, app: &App, area: Rect) {
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
     
+    // Create vertical layout: help text, selectors, file list
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(0)
+        .constraints([
+            Constraint::Length(1),  // Help text
+            Constraint::Length(5),  // Space for selectors
+            Constraint::Min(5),    // File list takes remaining space
+        ])
+        .split(inner);
+    
+    // Help text
+    let help_text = match app.active_selection {
+        ActiveSelection::GoodreadsFile => "Use ↑/↓ to navigate, Enter to select Goodreads file",
+        ActiveSelection::StorygraphFile => "Use ↑/↓ to navigate, Enter to select Storygraph file",
+    };
+    let help_para = Paragraph::new(help_text)
+        .style(Style::new().fg(Color::Yellow))
+        .alignment(Alignment::Center);
+    f.render_widget(help_para, vertical[0]);
+    
     // Create two-column layout for file selection
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .margin(0)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(inner);
+        .split(vertical[1]);
     
     // Draw Goodreads file selection
     draw_file_selector(f, app, columns[0], "Goodreads File", ActiveSelection::GoodreadsFile);
@@ -55,7 +76,7 @@ fn draw_file_selection(f: &mut Frame, app: &App, area: Rect) {
     draw_file_selector(f, app, columns[1], "Storygraph File", ActiveSelection::StorygraphFile);
     
     // Draw file list
-    draw_file_list(f, app, inner);
+    draw_file_list(f, app, vertical[2]);
 }
 
 fn draw_file_selector(f: &mut Frame, app: &App, area: Rect, title: &str, selection_type: ActiveSelection) {
@@ -67,8 +88,14 @@ fn draw_file_selector(f: &mut Frame, app: &App, area: Rect, title: &str, selecti
         Style::new().fg(Color::Gray)
     };
     
+    let title_with_indicator = if is_active {
+        format!("{} ← ACTIVE", title)
+    } else {
+        title.to_string()
+    };
+    
     let block = Block::default()
-        .title(title)
+        .title(title_with_indicator)
         .borders(Borders::ALL)
         .border_style(border_style);
     
@@ -375,10 +402,16 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     };
     
     let key_hints = match app.screen {
-        Screen::FileSelection => "Tab: Switch | Enter: Select | p: Process | q: Quit",
-        Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit",
-        Screen::DuplicateReview => "↑/↓: Navigate | y: Keep | n: Skip | a: Accept All | s: Skip All | c: Continue",
-        Screen::Error => "Press any key to continue",
+        Screen::FileSelection => {
+            let active_text = match app.active_selection {
+                ActiveSelection::GoodreadsFile => "Goodreads",
+                ActiveSelection::StorygraphFile => "Storygraph",
+            };
+            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | q: Quit", active_text)
+        }
+        Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
+        Screen::DuplicateReview => "↑/↓: Navigate | y: Keep | n: Skip | a: Accept All | s: Skip All | c: Continue".to_string(),
+        Screen::Error => "Press any key to continue".to_string(),
     };
     
     let status_span = Span::raw(format!(" {} ", status_text))
