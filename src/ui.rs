@@ -69,11 +69,11 @@ fn draw_file_selection(f: &mut Frame, app: &App, area: Rect) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(vertical[1]);
     
-    // Draw Goodreads file selection
-    draw_file_selector(f, app, columns[0], "Goodreads File", ActiveSelection::GoodreadsFile);
-    
     // Draw Storygraph file selection
-    draw_file_selector(f, app, columns[1], "Storygraph File", ActiveSelection::StorygraphFile);
+    draw_file_selector(f, app, columns[0], "Storygraph File", ActiveSelection::StorygraphFile);
+    
+    // Draw Goodreads file selection
+    draw_file_selector(f, app, columns[1], "Goodreads File", ActiveSelection::GoodreadsFile);
     
     // Draw file list
     draw_file_list(f, app, vertical[2]);

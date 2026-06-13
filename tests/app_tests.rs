@@ -71,13 +71,13 @@ fn test_app_select_file_storygraph() {
 #[test]
 fn test_app_switch_active_selection() {
     let mut app = App::new();
-    assert_eq!(app.active_selection, ActiveSelection::GoodreadsFile);
-    
-    app.switch_active_selection();
     assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
     
     app.switch_active_selection();
     assert_eq!(app.active_selection, ActiveSelection::GoodreadsFile);
+    
+    app.switch_active_selection();
+    assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
 }
 
 // ============================================================================

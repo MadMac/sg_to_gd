@@ -73,7 +73,7 @@ impl Default for App {
             storygraph_file: None,
             csv_files: Vec::new(),
             file_list_state,
-            active_selection: ActiveSelection::GoodreadsFile,
+            active_selection: ActiveSelection::StorygraphFile,
             goodreads_rows: Vec::new(),
             storygraph_rows: Vec::new(),
             export_rows: Vec::new(),
