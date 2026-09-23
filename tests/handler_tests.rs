@@ -343,16 +343,39 @@ fn test_handle_key_n_skips_match() {
 #[test]
 fn test_handle_key_a_accepts_all() {
     let mut app = create_test_app();
+    app.goodreads_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: "".to_string(),
+        }
+    ];
+    app.storygraph_rows = vec![
+        StorygraphRow {
+            isbn: "2222222222".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Two".to_string()),
+            author: Some("Author Two".to_string()),
+        },
+        StorygraphRow {
+            isbn: "3333333333".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Three".to_string()),
+            author: Some("Author Three".to_string()),
+        }
+    ];
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
+        FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
     ];
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('a'));
-    assert_eq!(app.resolutions.len(), 2);
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
-    assert_eq!(app.resolutions.get(&1), Some(&DuplicateResolution::KeepBoth));
+    // Accepting all continues straight to Results with the books kept
+    assert_eq!(app.screen, Screen::Results);
+    assert_eq!(app.export_rows.len(), 2);
+    assert!(app.resolutions.is_empty());
 }
 
 // ============================================================================
@@ -362,16 +385,33 @@ fn test_handle_key_a_accepts_all() {
 #[test]
 fn test_handle_key_s_skips_all_duplicate_review() {
     let mut app = create_test_app();
+    app.goodreads_rows = vec![
+        GoodreadsRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: "".to_string(),
+        }
+    ];
+    app.storygraph_rows = vec![
+        StorygraphRow {
+            isbn: "2222222222".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Two".to_string()),
+            author: Some("Author Two".to_string()),
+        }
+    ];
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
+        FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
     ];
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('s'));
-    assert_eq!(app.resolutions.len(), 2);
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
-    assert_eq!(app.resolutions.get(&1), Some(&DuplicateResolution::SkipStorygraph));
+    // Skipping all continues straight to Results with no books
+    assert_eq!(app.screen, Screen::Results);
+    assert!(app.export_rows.is_empty());
+    assert!(app.resolutions.is_empty());
 }
 
 // ============================================================================

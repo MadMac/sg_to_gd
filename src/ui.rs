@@ -6,7 +6,7 @@ use ratatui::{
     Frame,
 };
 use crate::app::{ActiveSelection, App, AppStatus, Screen};
-use crate::utils::Target;
+use crate::utils::{DuplicateResolution, Target};
 
 pub fn draw(f: &mut Frame, app: &App) {
     let rect = f.area();
@@ -343,7 +343,9 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
         .margin(0)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(10),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(inner);
@@ -391,13 +393,13 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
         }
     };
     
-    let similarity_percent = (current_match.similarity_score * 100.0) as usize;
+    let similarity_percent = current_match.similarity_score;
     
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .margin(0)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(vertical[1]);
+        .split(vertical[2]);
     
     let mut sg_content = Vec::new();
     sg_content.push(Line::from(Span::raw("Storygraph Book").fg(Color::Cyan).bold()));
@@ -432,10 +434,21 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     let target_para = Paragraph::new(target_content);
     f.render_widget(target_para, target_inner);
     
-    let similarity_text = Paragraph::new(format!("Similarity: {}%", similarity_percent))
-        .style(Style::new().fg(Color::Yellow).bold())
-        .alignment(Alignment::Center);
+    let similarity_text = Paragraph::new(format!(
+        "Similarity: {:.0}% — is this the same book already in your {} library?",
+        similarity_percent,
+        app.target.display_name()
+    ))
+    .style(Style::new().fg(Color::Yellow).bold())
+    .alignment(Alignment::Center);
     f.render_widget(similarity_text, vertical[0]);
+    
+    let meaning_text = Paragraph::new(
+        "Keep = export the Storygraph book anyway | Skip = leave it out of the export"
+    )
+    .style(Style::new().fg(Color::Gray))
+    .alignment(Alignment::Center);
+    f.render_widget(meaning_text, vertical[1]);
     
     let progress_text = Paragraph::new(format!(
         "Match {} of {} | {:>2}%",
@@ -445,7 +458,16 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     ))
     .style(Style::new().fg(Color::Gray))
     .alignment(Alignment::Center);
-    f.render_widget(progress_text, vertical[2]);
+    f.render_widget(progress_text, vertical[3]);
+    
+    let decided_text = Paragraph::new(format!(
+        "Decided: {} kept, {} skipped",
+        app.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count(),
+        app.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count(),
+    ))
+    .style(Style::new().fg(Color::Gray))
+    .alignment(Alignment::Center);
+    f.render_widget(decided_text, vertical[4]);
 }
 
 fn draw_error(f: &mut Frame, app: &App, area: Rect) {
@@ -507,7 +529,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit", active_text)
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
-        Screen::DuplicateReview => "↑/↓: Navigate | y: Keep | n: Skip | a: Accept All | s: Skip All | c: Continue".to_string(),
+        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | q: Quit".to_string(),
         Screen::Error => "Press any key to continue".to_string(),
     };
     

@@ -394,12 +394,14 @@ impl App {
         for i in 0..self.fuzzy_matches.len() {
             self.resolutions.insert(i, DuplicateResolution::KeepBoth);
         }
+        self.apply_resolutions_and_continue();
     }
     
     pub fn skip_all(&mut self) {
         for i in 0..self.fuzzy_matches.len() {
             self.resolutions.insert(i, DuplicateResolution::SkipStorygraph);
         }
+        self.apply_resolutions_and_continue();
     }
     
     pub fn apply_resolutions_and_continue(&mut self) {

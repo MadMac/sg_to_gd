@@ -464,6 +464,33 @@ fn test_find_fuzzy_matches_no_exact_isbn() {
 }
 
 #[test]
+fn test_find_fuzzy_matches_similarity_is_percentage() {
+    // Long titles used to produce raw skim scores well above 100 after the
+    // old score/100 conversion
+    let long_title = "The Extremely Long and Complicated Title of a Very Famous Book";
+    let gd_rows = vec![
+        GoodreadsRow {
+            title: Some(long_title.to_string()),
+            author: Some("Author".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: "".to_string(),
+        }
+    ];
+    let sg_rows = vec![
+        StorygraphRow {
+            isbn: "9999999999".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some(long_title.to_string()),
+            author: Some("Author".to_string()),
+        }
+    ];
+    
+    let matches = find_fuzzy_matches(&gd_rows, &sg_rows, 100);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].similarity_score, 100.0);
+}
+
+#[test]
 fn test_find_fuzzy_matches_sorted_by_score() {
     let gd_rows = vec![
         GoodreadsRow {

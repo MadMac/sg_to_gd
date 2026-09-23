@@ -74,6 +74,8 @@ pub struct ExportRow {
 pub struct FuzzyMatch {
     pub storygraph_index: usize,
     pub target_index: usize,
+    /// Title similarity as a percentage (0.0-100.0) of the target title's
+    /// self-match score
     pub similarity_score: f32,
 }
 
@@ -273,10 +275,17 @@ pub fn find_fuzzy_matches<T: TargetBook>(
             
             if let Some(score) = matcher.fuzzy_match(target_title, sg_title) {
                 if score >= threshold {
+                    // Skim scores are unbounded and scale with title length,
+                    // so normalize against the target title's self-match score
+                    // to get a 0-100 percent.
+                    let self_score = matcher
+                        .fuzzy_match(target_title, target_title)
+                        .unwrap_or(score)
+                        .max(1);
                     matches.push(FuzzyMatch {
                         storygraph_index: sg_idx,
                         target_index: target_idx,
-                        similarity_score: score as f32 / 100.0,
+                        similarity_score: (score as f32 / self_score as f32 * 100.0).min(100.0),
                     });
                 }
             }
