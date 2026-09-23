@@ -6,6 +6,7 @@ use ratatui::{
     Frame,
 };
 use crate::app::{ActiveSelection, App, AppStatus, Screen};
+use crate::utils::Target;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let rect = f.area();
@@ -22,6 +23,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     
     // Draw main content based on screen
     match app.screen {
+        Screen::ModeSelection => draw_mode_selection(f, app, layout[0]),
         Screen::FileSelection => draw_file_selection(f, app, layout[0]),
         Screen::Results => draw_results(f, app, layout[0]),
         Screen::DuplicateReview => draw_duplicate_review(f, app, layout[0]),
@@ -30,6 +32,45 @@ pub fn draw(f: &mut Frame, app: &App) {
     
     // Draw status bar
     draw_status_bar(f, app, layout[1]);
+}
+
+fn draw_mode_selection(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" sg_to_gd ".bold())
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Cyan));
+    
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+    
+    // Help text
+    let help_para = Paragraph::new("Select Sync Target | Use ↑/↓ to navigate | Enter to confirm | Esc to quit")
+        .style(Style::new().fg(Color::Yellow))
+        .alignment(Alignment::Center);
+    f.render_widget(help_para, inner);
+    
+    // Mode selection list
+    let modes = vec!["Goodreads Sync", "Hardcover Sync"];
+    let items: Vec<ListItem> = modes
+        .iter()
+        .map(|mode| {
+            let content = Line::from(Span::raw(*mode));
+            ListItem::new(content)
+        })
+        .collect();
+    
+    let list = List::new(items)
+        .highlight_style(Style::new().fg(Color::Green).bold())
+        .highlight_symbol("> ");
+    
+    let list_area = Rect {
+        x: inner.x,
+        y: inner.y + 2,
+        width: inner.width,
+        height: inner.height - 2,
+    };
+    
+    f.render_stateful_widget(list, list_area, &mut app.mode_list_state.clone());
 }
 
 fn draw_file_selection(f: &mut Frame, app: &App, area: Rect) {
@@ -41,42 +82,62 @@ fn draw_file_selection(f: &mut Frame, app: &App, area: Rect) {
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
     
-    // Create vertical layout: help text, selectors, file list
+    // Mode indicator
+    let mode_text = match app.target {
+        Target::Goodreads => "Mode: Goodreads Sync",
+        Target::Hardcover => "Mode: Hardcover Sync",
+    };
+    let mode_para = Paragraph::new(mode_text)
+        .style(Style::new().fg(Color::Yellow).bold())
+        .alignment(Alignment::Center);
+    
+    // Create vertical layout: mode, help text, selectors, file list
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .margin(0)
         .constraints([
+            Constraint::Length(1),  // Mode indicator
             Constraint::Length(1),  // Help text
             Constraint::Length(5),  // Space for selectors
             Constraint::Min(5),    // File list takes remaining space
         ])
         .split(inner);
     
+    // Draw mode indicator
+    f.render_widget(mode_para, vertical[0]);
+    
     // Help text
     let help_text = match app.active_selection {
-        ActiveSelection::GoodreadsFile => "Use ↑/↓ to navigate, Enter to select Goodreads file",
+        ActiveSelection::TargetFile => match app.target {
+            Target::Goodreads => "Use ↑/↓ to navigate, Enter to select Goodreads file",
+            Target::Hardcover => "Use ↑/↓ to navigate, Enter to select Hardcover file",
+        },
         ActiveSelection::StorygraphFile => "Use ↑/↓ to navigate, Enter to select Storygraph file",
     };
     let help_para = Paragraph::new(help_text)
         .style(Style::new().fg(Color::Yellow))
         .alignment(Alignment::Center);
-    f.render_widget(help_para, vertical[0]);
+    f.render_widget(help_para, vertical[1]);
     
     // Create two-column layout for file selection
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .margin(0)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(vertical[1]);
+        .split(vertical[2]);
     
     // Draw Storygraph file selection
     draw_file_selector(f, app, columns[0], "Storygraph File", ActiveSelection::StorygraphFile);
     
-    // Draw Goodreads file selection
-    draw_file_selector(f, app, columns[1], "Goodreads File", ActiveSelection::GoodreadsFile);
+    // Draw target file selection (Goodreads or Hardcover based on mode)
+    let target_label = match app.target {
+        Target::Goodreads => "Goodreads File",
+        Target::Hardcover => "Hardcover File",
+    };
+    draw_file_selector(f, app, columns[1], target_label, ActiveSelection::TargetFile);
     
     // Draw file list
-    draw_file_list(f, app, vertical[2]);
+    draw_file_list(f, app, vertical[3]);
 }
 
 fn draw_file_selector(f: &mut Frame, app: &App, area: Rect, title: &str, selection_type: ActiveSelection) {
@@ -104,7 +165,7 @@ fn draw_file_selector(f: &mut Frame, app: &App, area: Rect, title: &str, selecti
     
     // Display selected file
     let selected_file = match selection_type {
-        ActiveSelection::GoodreadsFile => app.get_selected_goodreads_file(),
+        ActiveSelection::TargetFile => app.get_selected_target_file(),
         ActiveSelection::StorygraphFile => app.get_selected_storygraph_file(),
     };
     
@@ -173,9 +234,14 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
     
     // Summary
     let selected_count = app.export_rows.iter().filter(|r| r.selected).count();
+    let mode_text = match app.target {
+        Target::Goodreads => "to Goodreads",
+        Target::Hardcover => "to Hardcover",
+    };
     let summary = Paragraph::new(format!(
-        "Found {} books to export ({} selected)",
+        "Found {} books to export {} ({} selected)",
         app.export_rows.len(),
+        mode_text,
         selected_count
     ))
     .style(Style::new().fg(Color::Green).bold())
@@ -295,12 +361,36 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     
     let current_match = &app.fuzzy_matches[current_idx];
     let sg_row = &app.storygraph_rows[current_match.storygraph_index];
-    let gd_row = &app.goodreads_rows[current_match.goodreads_index];
     
     let sg_title = sg_row.title.as_deref().unwrap_or("Unknown Title");
     let sg_author = sg_row.author.as_deref().unwrap_or("Unknown Author");
-    let gd_title = gd_row.title.as_deref().unwrap_or("Unknown Title");
-    let gd_author = gd_row.author.as_deref().unwrap_or("Unknown Author");
+    
+    // Get target row based on mode
+    let (target_label, target_color, target_title, target_author, target_isbn, target_isbn13) = match app.target {
+        Target::Goodreads => {
+            let gd_row = &app.goodreads_rows[current_match.target_index];
+            (
+                "Goodreads Book",
+                Color::Magenta,
+                gd_row.title.as_deref().unwrap_or("Unknown Title"),
+                gd_row.author.as_deref().unwrap_or("Unknown Author"),
+                &gd_row.isbn as &str,
+                &gd_row.isbn13 as &str,
+            )
+        }
+        Target::Hardcover => {
+            let hc_row = &app.hardcover_rows[current_match.target_index];
+            (
+                "Hardcover Book",
+                Color::Yellow,
+                hc_row.title.as_deref().unwrap_or("Unknown Title"),
+                hc_row.author.as_deref().unwrap_or("Unknown Author"),
+                &hc_row.isbn as &str,
+                &hc_row.isbn13 as &str,
+            )
+        }
+    };
+    
     let similarity_percent = (current_match.similarity_score * 100.0) as usize;
     
     let columns = Layout::default()
@@ -324,23 +414,23 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     let sg_para = Paragraph::new(sg_content);
     f.render_widget(sg_para, sg_inner);
     
-    let mut gd_content = Vec::new();
-    gd_content.push(Line::from(Span::raw("Goodreads Book").fg(Color::Magenta).bold()));
-    gd_content.push(Line::from(Span::raw("")));
-    gd_content.push(Line::from(Span::raw(format!("Title:   {}", gd_title)).fg(Color::White)));
-    gd_content.push(Line::from(Span::raw(format!("Author:  {}", gd_author)).fg(Color::Yellow)));
-    gd_content.push(Line::from(Span::raw(format!("ISBN:    {}", gd_row.isbn)).fg(Color::Green)));
-    if !gd_row.isbn13.is_empty() {
-        gd_content.push(Line::from(Span::raw(format!("ISBN13:  {}", gd_row.isbn13)).fg(Color::Green)));
+    let mut target_content = Vec::new();
+    target_content.push(Line::from(Span::raw(target_label).fg(target_color).bold()));
+    target_content.push(Line::from(Span::raw("")));
+    target_content.push(Line::from(Span::raw(format!("Title:   {}", target_title)).fg(Color::White)));
+    target_content.push(Line::from(Span::raw(format!("Author:  {}", target_author)).fg(Color::Yellow)));
+    target_content.push(Line::from(Span::raw(format!("ISBN:    {}", target_isbn)).fg(Color::Green)));
+    if !target_isbn13.is_empty() {
+        target_content.push(Line::from(Span::raw(format!("ISBN13:  {}", target_isbn13)).fg(Color::Green)));
     }
     
-    let gd_block = Block::default()
+    let target_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::new().fg(Color::Magenta));
-    let gd_inner = columns[1].inner(Margin::new(1, 1));
-    f.render_widget(gd_block, columns[1]);
-    let gd_para = Paragraph::new(gd_content);
-    f.render_widget(gd_para, gd_inner);
+        .border_style(Style::new().fg(target_color));
+    let target_inner = columns[1].inner(Margin::new(1, 1));
+    f.render_widget(target_block, columns[1]);
+    let target_para = Paragraph::new(target_content);
+    f.render_widget(target_para, target_inner);
     
     let similarity_text = Paragraph::new(format!("Similarity: {}%", similarity_percent))
         .style(Style::new().fg(Color::Yellow).bold())
@@ -395,19 +485,26 @@ fn draw_error(f: &mut Frame, app: &App, area: Rect) {
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let status_text = match app.status {
         AppStatus::Idle => "Ready",
-        AppStatus::LoadingGoodreads => "Loading Goodreads...",
+        AppStatus::LoadingGoodreads => match app.target {
+            Target::Goodreads => "Loading Goodreads...",
+            Target::Hardcover => "Loading Hardcover...",
+        },
         AppStatus::LoadingStorygraph => "Loading Storygraph...",
         AppStatus::Complete => "Complete",
         AppStatus::Error(_) => "Error",
     };
     
     let key_hints = match app.screen {
+        Screen::ModeSelection => "↑/↓: Navigate | Enter: Select | Esc: Quit".to_string(),
         Screen::FileSelection => {
             let active_text = match app.active_selection {
-                ActiveSelection::GoodreadsFile => "Goodreads",
+                ActiveSelection::TargetFile => match app.target {
+                    Target::Goodreads => "Goodreads",
+                    Target::Hardcover => "Hardcover",
+                },
                 ActiveSelection::StorygraphFile => "Storygraph",
             };
-            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | q: Quit", active_text)
+            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit", active_text)
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
         Screen::DuplicateReview => "↑/↓: Navigate | y: Keep | n: Skip | a: Accept All | s: Skip All | c: Continue".to_string(),

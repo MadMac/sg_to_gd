@@ -10,11 +10,11 @@ use std::fs;
 fn test_app_new_initial_state() {
     let app = App::new();
     assert!(app.running);
-    assert_eq!(app.screen, Screen::FileSelection);
+    assert_eq!(app.screen, Screen::ModeSelection);
     assert_eq!(app.status, AppStatus::Idle);
     assert_eq!(app.progress, 0);
     assert!(app.message.is_empty());
-    assert!(app.goodreads_file.is_none());
+    assert!(app.target_file.is_none());
     assert!(app.storygraph_file.is_none());
     assert!(app.export_rows.is_empty());
 }
@@ -49,11 +49,11 @@ fn test_app_select_file_goodreads() {
     let mut app = App::new();
     app.csv_files = vec!["file1.csv".to_string(), "file2.csv".to_string()];
     app.file_list_state.select(Some(0));
-    app.active_selection = ActiveSelection::GoodreadsFile;
+    app.active_selection = ActiveSelection::TargetFile;
     
     app.select_file();
     
-    assert_eq!(app.goodreads_file, Some("file1.csv".to_string()));
+    assert_eq!(app.target_file, Some("file1.csv".to_string()));
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn test_app_switch_active_selection() {
     assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
     
     app.switch_active_selection();
-    assert_eq!(app.active_selection, ActiveSelection::GoodreadsFile);
+    assert_eq!(app.active_selection, ActiveSelection::TargetFile);
     
     app.switch_active_selection();
     assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
@@ -124,9 +124,9 @@ fn test_app_move_selection_up_file_selection() {
 fn test_app_move_selection_down_results() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
-        ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new_simple("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -139,9 +139,9 @@ fn test_app_move_selection_down_results() {
 fn test_app_move_selection_up_results() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
-        ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new_simple("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
     ];
     app.results_list_state.select(Some(2));
     app.screen = Screen::Results;
@@ -158,13 +158,13 @@ fn test_app_move_selection_up_results() {
 fn test_app_toggle_book_selection() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
     
-    // Initially all books are selected (default in ExportRow::new)
+    // Initially all books are selected (default in ExportRow)
     assert!(app.export_rows[0].selected);
     
     app.toggle_book_selection();
@@ -217,9 +217,9 @@ fn test_app_go_back() {
 fn test_app_duplicate_navigation_next() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
-        FuzzyMatch { storygraph_index: 2, goodreads_index: 2, similarity_score: 0.85 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
     ];
     app.current_match_index = 0;
     
@@ -238,9 +238,9 @@ fn test_app_duplicate_navigation_next() {
 fn test_app_duplicate_navigation_previous() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
-        FuzzyMatch { storygraph_index: 2, goodreads_index: 2, similarity_score: 0.85 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
     ];
     app.current_match_index = 2;
     
@@ -263,8 +263,8 @@ fn test_app_duplicate_navigation_previous() {
 fn test_app_accept_current() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     
@@ -277,8 +277,8 @@ fn test_app_accept_current() {
 fn test_app_skip_current() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     
@@ -291,7 +291,7 @@ fn test_app_skip_current() {
 fn test_app_skip_current_last_match_auto_continues() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     app.current_match_index = 0;
     app.goodreads_rows = vec![
@@ -322,7 +322,7 @@ fn test_app_skip_current_last_match_auto_continues() {
 fn test_app_accept_current_last_match_auto_continues() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     app.current_match_index = 0;
     app.goodreads_rows = vec![
@@ -353,9 +353,9 @@ fn test_app_accept_current_last_match_auto_continues() {
 fn test_app_accept_all() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
-        FuzzyMatch { storygraph_index: 2, goodreads_index: 2, similarity_score: 0.85 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
     ];
     
     app.accept_all();
@@ -369,9 +369,9 @@ fn test_app_accept_all() {
 fn test_app_skip_all() {
     let mut app = App::new();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
-        FuzzyMatch { storygraph_index: 2, goodreads_index: 2, similarity_score: 0.85 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
     ];
     
     app.skip_all();
@@ -417,8 +417,8 @@ fn test_app_apply_resolutions_and_continue() {
     
     // Set up fuzzy matches - both SG books fuzzy match with GR book
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 0, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 0.90 },
     ];
     
     // Accept first, skip second
@@ -445,12 +445,12 @@ fn test_app_apply_resolutions_and_continue() {
 // ============================================================================
 
 #[test]
-fn test_app_get_selected_goodreads_file() {
+fn test_app_get_selected_target_file() {
     let mut app = App::new();
-    assert!(app.get_selected_goodreads_file().is_none());
+    assert!(app.get_selected_target_file().is_none());
     
-    app.goodreads_file = Some("test.csv".to_string());
-    assert_eq!(app.get_selected_goodreads_file(), Some("test.csv"));
+    app.target_file = Some("test.csv".to_string());
+    assert_eq!(app.get_selected_target_file(), Some("test.csv"));
 }
 
 #[test]

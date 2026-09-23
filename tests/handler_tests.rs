@@ -69,7 +69,7 @@ fn test_handle_key_q_quits_from_results() {
 fn test_handle_key_p_processes_files() {
     let mut app = create_test_app();
     app.csv_files = vec!["goodreads.csv".to_string(), "storygraph.csv".to_string()];
-    app.goodreads_file = Some("goodreads.csv".to_string());
+    app.target_file = Some("goodreads.csv".to_string());
     app.storygraph_file = Some("storygraph.csv".to_string());
     app.screen = Screen::FileSelection;
     
@@ -118,18 +118,18 @@ fn test_handle_key_enter_selects_file() {
     let mut app = create_test_app();
     app.csv_files = vec!["file1.csv".to_string(), "file2.csv".to_string()];
     app.file_list_state.select(Some(0));
-    app.active_selection = ActiveSelection::GoodreadsFile;
+    app.active_selection = ActiveSelection::TargetFile;
     app.screen = Screen::FileSelection;
     
     handle_key(&mut app, KeyCode::Enter);
-    assert_eq!(app.goodreads_file, Some("file1.csv".to_string()));
+    assert_eq!(app.target_file, Some("file1.csv".to_string()));
 }
 
 #[test]
 fn test_handle_key_enter_toggles_book() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -143,8 +143,8 @@ fn test_handle_key_enter_toggles_book() {
 fn test_handle_key_enter_accepts_match() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     app.screen = Screen::DuplicateReview;
@@ -184,8 +184,8 @@ fn test_handle_key_down_file_selection() {
 fn test_handle_key_down_results() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -198,8 +198,8 @@ fn test_handle_key_down_results() {
 fn test_handle_key_down_duplicate_review() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     app.screen = Screen::DuplicateReview;
@@ -227,8 +227,8 @@ fn test_handle_key_up_file_selection() {
 fn test_handle_key_up_results() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
     ];
     app.results_list_state.select(Some(1));
     app.screen = Screen::Results;
@@ -241,8 +241,8 @@ fn test_handle_key_up_results() {
 fn test_handle_key_up_duplicate_review() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 1;
     app.screen = Screen::DuplicateReview;
@@ -258,14 +258,14 @@ fn test_handle_key_up_duplicate_review() {
 #[test]
 fn test_handle_key_tab_switches_selection() {
     let mut app = create_test_app();
-    app.active_selection = ActiveSelection::GoodreadsFile;
+    app.active_selection = ActiveSelection::TargetFile;
     app.screen = Screen::FileSelection;
     
     handle_key(&mut app, KeyCode::Tab);
     assert_eq!(app.active_selection, ActiveSelection::StorygraphFile);
     
     handle_key(&mut app, KeyCode::Tab);
-    assert_eq!(app.active_selection, ActiveSelection::GoodreadsFile);
+    assert_eq!(app.active_selection, ActiveSelection::TargetFile);
 }
 
 // ============================================================================
@@ -276,7 +276,7 @@ fn test_handle_key_tab_switches_selection() {
 fn test_handle_key_space_toggles_book() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -303,8 +303,8 @@ fn test_handle_key_space_no_effect_outside_results() {
 fn test_handle_key_y_accepts_match() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     app.screen = Screen::DuplicateReview;
@@ -322,8 +322,8 @@ fn test_handle_key_y_accepts_match() {
 fn test_handle_key_n_skips_match() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     app.screen = Screen::DuplicateReview;
@@ -341,8 +341,8 @@ fn test_handle_key_n_skips_match() {
 fn test_handle_key_a_accepts_all() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.screen = Screen::DuplicateReview;
     
@@ -360,8 +360,8 @@ fn test_handle_key_a_accepts_all() {
 fn test_handle_key_s_skips_all_duplicate_review() {
     let mut app = create_test_app();
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
-        FuzzyMatch { storygraph_index: 1, goodreads_index: 1, similarity_score: 0.90 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.screen = Screen::DuplicateReview;
     
@@ -399,7 +399,7 @@ fn test_handle_key_c_applies_resolutions() {
     ];
     
     app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, goodreads_index: 0, similarity_score: 0.95 },
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     
     app.resolutions.insert(0, DuplicateResolution::KeepBoth);

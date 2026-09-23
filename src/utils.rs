@@ -1,9 +1,33 @@
 use chrono::Local;
+use csv::StringRecord;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Deserializer};
 use std::fs::File;
 use std::path::Path;
+
+// Target sync mode
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Goodreads,
+    Hardcover,
+}
+
+impl Target {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Target::Goodreads => "goodreads",
+            Target::Hardcover => "hardcover",
+        }
+    }
+}
+
+// Trait for shared book matching logic
+pub trait TargetBook {
+    fn isbn(&self) -> &str;
+    fn isbn13(&self) -> &str;
+    fn title(&self) -> Option<&str>;
+}
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct GoodreadsRow {
@@ -36,12 +60,13 @@ pub struct ExportRow {
     pub title: Option<String>,
     pub author: Option<String>,
     pub selected: bool,
+    pub source_index: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct FuzzyMatch {
     pub storygraph_index: usize,
-    pub goodreads_index: usize,
+    pub target_index: usize,
     pub similarity_score: f32,
 }
 
@@ -62,6 +87,54 @@ impl Default for GoodreadsRow {
     }
 }
 
+impl TargetBook for GoodreadsRow {
+    fn isbn(&self) -> &str {
+        &self.isbn
+    }
+    fn isbn13(&self) -> &str {
+        &self.isbn13
+    }
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+}
+
+// Hardcover CSV export structure
+#[derive(Debug, Deserialize, Clone)]
+pub struct HardcoverRow {
+    #[serde(rename = "Title", default)]
+    pub title: Option<String>,
+    #[serde(rename = "Author", default)]
+    pub author: Option<String>,
+    #[serde(rename = "ISBN 10", deserialize_with = "clean_isbn_from_str", default)]
+    pub isbn: String,
+    #[serde(rename = "ISBN 13", deserialize_with = "clean_isbn_from_str", default)]
+    pub isbn13: String,
+}
+
+impl Default for HardcoverRow {
+    fn default() -> Self {
+        HardcoverRow {
+            title: None,
+            author: None,
+            isbn: String::new(),
+            isbn13: String::new(),
+        }
+    }
+}
+
+impl TargetBook for HardcoverRow {
+    fn isbn(&self) -> &str {
+        &self.isbn
+    }
+    fn isbn13(&self) -> &str {
+        &self.isbn13
+    }
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+}
+
 impl Default for StorygraphRow {
     fn default() -> Self {
         StorygraphRow {
@@ -74,13 +147,27 @@ impl Default for StorygraphRow {
 }
 
 impl ExportRow {
-    pub fn new(isbn: String, bookshelf: String, title: Option<String>, author: Option<String>) -> Self {
+    pub fn new(isbn: String, bookshelf: String, title: Option<String>, author: Option<String>, source_index: usize) -> Self {
         ExportRow {
             isbn,
             bookshelf,
             title,
             author,
             selected: true,
+            source_index,
+        }
+    }
+    
+    /// Backward compatible constructor with default source_index = 0
+    #[allow(dead_code)]
+    pub fn new_simple(isbn: String, bookshelf: String, title: Option<String>, author: Option<String>) -> Self {
+        ExportRow {
+            isbn,
+            bookshelf,
+            title,
+            author,
+            selected: true,
+            source_index: 0,
         }
     }
 }
@@ -118,16 +205,16 @@ pub fn get_storygraph_rows(contents: &str) -> Vec<StorygraphRow> {
     cleaned_storygraph_rows
 }
 
-pub fn check_if_exists_already(gd_rows: &[GoodreadsRow], isbn: &str) -> bool {
-    gd_rows
+pub fn check_if_exists_already<T: TargetBook>(target_rows: &[T], isbn: &str) -> bool {
+    target_rows
         .iter()
-        .any(|row| row.isbn == isbn || row.isbn13 == isbn)
+        .any(|row| row.isbn() == isbn || row.isbn13() == isbn)
 }
 
-/// Check if a Storygraph book already exists in Goodreads by ISBN or by title similarity
-pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &StorygraphRow) -> bool {
+/// Check if a Storygraph book already exists in target by ISBN or by title similarity
+pub fn book_already_exists<T: TargetBook>(target_rows: &[T], sg_row: &StorygraphRow) -> bool {
     // First check by ISBN
-    if check_if_exists_already(gd_rows, &sg_row.isbn) {
+    if check_if_exists_already(target_rows, &sg_row.isbn) {
         return true;
     }
     
@@ -138,18 +225,14 @@ pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &Story
     }
     
     let matcher = SkimMatcherV2::default();
-    for gd_row in gd_rows {
-        let gd_title = gd_row.title.as_deref().unwrap_or("");
-        if gd_title.is_empty() {
+    for target_row in target_rows {
+        let target_title = target_row.title().unwrap_or("");
+        if target_title.is_empty() {
             continue;
         }
         
         // Use fuzzy matching to check if titles are similar
-        if let Some(score) = matcher.fuzzy_match(gd_title, sg_title) {
-            // High threshold - essentially exact match for practical purposes
-            // This catches books with the same title but different ISBNs
-            // The fuzzy matcher returns scores typically in the range of 0-1000+
-            // Using 400 as threshold to catch most exact matches
+        if let Some(score) = matcher.fuzzy_match(target_title, sg_title) {
             if score >= 400 {
                 return true;
             }
@@ -159,8 +242,18 @@ pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &Story
     false
 }
 
-pub fn find_fuzzy_matches(
-    gd_rows: &[GoodreadsRow],
+/// Check if a Storygraph book already exists in Goodreads by ISBN or by title similarity
+pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &StorygraphRow) -> bool {
+    book_already_exists(gd_rows, sg_row)
+}
+
+/// Check if a Storygraph book already exists in Hardcover by ISBN or by title similarity
+pub fn book_already_exists_in_hardcover(hc_rows: &[HardcoverRow], sg_row: &StorygraphRow) -> bool {
+    book_already_exists(hc_rows, sg_row)
+}
+
+pub fn find_fuzzy_matches<T: TargetBook>(
+    target_rows: &[T],
     sg_rows: &[StorygraphRow],
     threshold: i64,
 ) -> Vec<FuzzyMatch> {
@@ -174,22 +267,22 @@ pub fn find_fuzzy_matches(
             continue;
         }
         
-        if check_if_exists_already(gd_rows, &sg_row.isbn) {
+        if check_if_exists_already(target_rows, &sg_row.isbn) {
             continue;
         }
         
-        for (gd_idx, gd_row) in gd_rows.iter().enumerate() {
-            let gd_title = gd_row.title.as_deref().unwrap_or("");
+        for (target_idx, target_row) in target_rows.iter().enumerate() {
+            let target_title = target_row.title().unwrap_or("");
             
-            if gd_title.is_empty() {
+            if target_title.is_empty() {
                 continue;
             }
             
-            if let Some(score) = matcher.fuzzy_match(gd_title, sg_title) {
+            if let Some(score) = matcher.fuzzy_match(target_title, sg_title) {
                 if score >= threshold {
                     matches.push(FuzzyMatch {
                         storygraph_index: sg_idx,
-                        goodreads_index: gd_idx,
+                        target_index: target_idx,
                         similarity_score: score as f32 / 100.0,
                     });
                 }
@@ -204,7 +297,7 @@ pub fn find_fuzzy_matches(
 pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {
     let mut export_rows = Vec::new();
     
-    for sg_row in sg_rows {
+    for (idx, sg_row) in sg_rows.into_iter().enumerate() {
         // Check if book already exists in Goodreads by ISBN or title
         if book_already_exists_in_goodreads(&gd_rows, &sg_row) {
             continue;
@@ -215,11 +308,46 @@ pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow
             "to-read".to_string(),
             sg_row.title.clone(),
             sg_row.author.clone(),
+            idx,
         );
         export_rows.push(new_row);
     }
     
     export_rows
+}
+
+pub fn find_hardcover_missing_books(hc_rows: Vec<HardcoverRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {
+    let mut export_rows = Vec::new();
+    
+    for (idx, sg_row) in sg_rows.into_iter().enumerate() {
+        // Check if book already exists in Hardcover by ISBN or title
+        if book_already_exists_in_hardcover(&hc_rows, &sg_row) {
+            continue;
+        }
+        
+        let new_row = ExportRow::new(
+            sg_row.isbn.clone(),
+            "to-read".to_string(),
+            sg_row.title.clone(),
+            sg_row.author.clone(),
+            idx,
+        );
+        export_rows.push(new_row);
+    }
+    
+    export_rows
+}
+
+pub fn get_hardcover_rows(contents: &str) -> Vec<HardcoverRow> {
+    let mut hc_reader = csv::Reader::from_reader(contents.as_bytes());
+    let mut cleaned_hardcover_rows: Vec<HardcoverRow> = Vec::new();
+    for result in hc_reader.deserialize() {
+        let record: HardcoverRow = result.unwrap();
+        if record.isbn.len() > 0 || record.isbn13.len() > 0 {
+            cleaned_hardcover_rows.push(record);
+        }
+    }
+    cleaned_hardcover_rows
 }
 
 pub fn save_export(rows: &[ExportRow], filename: &str) -> Result<(), String> {
@@ -258,6 +386,59 @@ pub fn generate_output_filename() -> String {
     format!("export_{}.csv", formatted_date)
 }
 
+pub fn generate_output_filename_with_mode(target: Target) -> String {
+    let today = Local::now().date_naive();
+    let formatted_date = today.format("%Y-%m-%d").to_string();
+    format!("export_{}_{}.csv", target.as_str(), formatted_date)
+}
+
+/// Storygraph CSV data with headers and records for full format preservation
+#[derive(Debug, Clone)]
+pub struct StorygraphCsv {
+    pub headers: StringRecord,
+    pub records: Vec<StringRecord>,
+}
+
+impl StorygraphCsv {
+    pub fn from_string(contents: &str) -> Result<Self, String> {
+        let mut reader = csv::Reader::from_reader(contents.as_bytes());
+        let headers = reader.headers().cloned().map_err(|e| e.to_string())?;
+        let records: Vec<StringRecord> = reader.records()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(StorygraphCsv { headers, records })
+    }
+}
+
+/// Save export in full Storygraph format for Hardcover mode
+pub fn save_hardcover_export(
+    storygraph_csv: &StorygraphCsv,
+    selected_indices: &[usize],
+    filename: &str,
+) -> Result<(), String> {
+    let file_path = Path::new(filename);
+    
+    if file_path.exists() {
+        return Err(format!("The file {} already exists.", file_path.display()));
+    }
+    
+    let file = File::create(file_path).map_err(|e| e.to_string())?;
+    let mut writer = csv::Writer::from_writer(file);
+    
+    // Write headers
+    writer.write_record(&storygraph_csv.headers).map_err(|e| e.to_string())?;
+    
+    // Write selected records
+    for &idx in selected_indices {
+        if idx < storygraph_csv.records.len() {
+            writer.write_record(&storygraph_csv.records[idx]).map_err(|e| e.to_string())?;
+        }
+    }
+    
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn get_csv_files_in_directory(dir: &str) -> Vec<String> {
     let mut files = Vec::new();
     
@@ -275,4 +456,30 @@ pub fn get_csv_files_in_directory(dir: &str) -> Vec<String> {
     
     files.sort();
     files
+}
+
+/// Validate that a CSV file has the required headers for a given target
+pub fn validate_file(target: Target, contents: &str) -> Result<(), String> {
+    let mut reader = csv::Reader::from_reader(contents.as_bytes());
+    let headers = reader.headers().map_err(|e| e.to_string())?;
+    
+    let required_headers = match target {
+        Target::Goodreads => vec!["Title", "ISBN", "ISBN13"],
+        Target::Hardcover => vec!["Title", "Author", "ISBN 10", "ISBN 13"],
+    };
+    
+    for required in required_headers {
+        if !headers.iter().any(|h| h == required) {
+            return Err(format!(
+                "File does not appear to be a valid {} CSV. Missing required column: {}",
+                match target {
+                    Target::Goodreads => "Goodreads",
+                    Target::Hardcover => "Hardcover",
+                },
+                required
+            ));
+        }
+    }
+    
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, StorygraphRow, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_fuzzy_matches, generate_output_filename, get_goodreads_rows, get_storygraph_rows, save_export};
+use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows, save_export, save_hardcover_export, validate_file};
 use std::collections::HashMap;
 use ratatui::widgets::ListState;
 use std::fs;
@@ -14,6 +14,7 @@ pub enum AppStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Screen {
+    ModeSelection,
     FileSelection,
     Results,
     DuplicateReview,
@@ -22,7 +23,7 @@ pub enum Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ActiveSelection {
-    GoodreadsFile,
+    TargetFile,
     StorygraphFile,
 }
 
@@ -33,8 +34,12 @@ pub struct App {
     pub progress: u8,
     pub message: String,
     
+    // Mode selection
+    pub target: Target,
+    pub mode_list_state: ListState,
+    
     // File selection
-    pub goodreads_file: Option<String>,
+    pub target_file: Option<String>,
     pub storygraph_file: Option<String>,
     pub csv_files: Vec<String>,
     pub file_list_state: ListState,
@@ -42,7 +47,9 @@ pub struct App {
     
     // Processing
     pub goodreads_rows: Vec<GoodreadsRow>,
+    pub hardcover_rows: Vec<HardcoverRow>,
     pub storygraph_rows: Vec<StorygraphRow>,
+    pub storygraph_csv: Option<StorygraphCsv>,
     
     // Results
     pub export_rows: Vec<ExportRow>,
@@ -63,19 +70,26 @@ impl Default for App {
         let mut results_list_state = ListState::default();
         results_list_state.select(Some(0));
         
+        let mut mode_list_state = ListState::default();
+        mode_list_state.select(Some(0));
+        
         App {
             running: true,
-            screen: Screen::FileSelection,
+            screen: Screen::ModeSelection,
             status: AppStatus::Idle,
             progress: 0,
             message: String::new(),
-            goodreads_file: None,
+            target: Target::Goodreads,
+            mode_list_state,
+            target_file: None,
             storygraph_file: None,
             csv_files: Vec::new(),
             file_list_state,
             active_selection: ActiveSelection::StorygraphFile,
             goodreads_rows: Vec::new(),
+            hardcover_rows: Vec::new(),
             storygraph_rows: Vec::new(),
+            storygraph_csv: None,
             export_rows: Vec::new(),
             output_file: None,
             results_list_state,
@@ -104,8 +118,8 @@ impl App {
         if let Some(selected) = self.file_list_state.selected() {
             if selected < self.csv_files.len() {
                 match self.active_selection {
-                    ActiveSelection::GoodreadsFile => {
-                        self.goodreads_file = Some(self.csv_files[selected].clone());
+                    ActiveSelection::TargetFile => {
+                        self.target_file = Some(self.csv_files[selected].clone());
                     }
                     ActiveSelection::StorygraphFile => {
                         self.storygraph_file = Some(self.csv_files[selected].clone());
@@ -155,10 +169,38 @@ impl App {
         }
     }
     
+    pub fn move_mode_selection_down(&mut self) {
+        if let Some(selected) = self.mode_list_state.selected() {
+            let new_selection = selected.saturating_add(1).min(1); // Only 2 modes: 0 and 1
+            self.mode_list_state.select(Some(new_selection));
+        } else {
+            self.mode_list_state.select(Some(0));
+        }
+    }
+    
+    pub fn move_mode_selection_up(&mut self) {
+        if let Some(selected) = self.mode_list_state.selected() {
+            let new_selection = selected.saturating_sub(1);
+            self.mode_list_state.select(Some(new_selection));
+        }
+    }
+    
+    pub fn select_mode(&mut self) {
+        if let Some(selected) = self.mode_list_state.selected() {
+            self.target = match selected {
+                0 => Target::Goodreads,
+                1 => Target::Hardcover,
+                _ => Target::Goodreads,
+            };
+            self.screen = Screen::FileSelection;
+            self.load_csv_files();
+        }
+    }
+    
     pub fn switch_active_selection(&mut self) {
         self.active_selection = match self.active_selection {
-            ActiveSelection::GoodreadsFile => ActiveSelection::StorygraphFile,
-            ActiveSelection::StorygraphFile => ActiveSelection::GoodreadsFile,
+            ActiveSelection::TargetFile => ActiveSelection::StorygraphFile,
+            ActiveSelection::StorygraphFile => ActiveSelection::TargetFile,
         };
     }
     
@@ -171,26 +213,49 @@ impl App {
     }
     
     pub fn process_files(&mut self) -> Result<(), String> {
-        let gd_file = self.goodreads_file.as_ref().ok_or("No Goodreads file selected")?;
+        let target_file = self.target_file.as_ref().ok_or("No target file selected")?;
         let sg_file = self.storygraph_file.as_ref().ok_or("No Storygraph file selected")?;
         
         self.status = AppStatus::LoadingGoodreads;
         self.progress = 0;
         
-        let goodreads_contents = fs::read_to_string(gd_file)
-            .map_err(|e| format!("Failed to read Goodreads file: {}", e))?;
+        // Load and validate target file based on mode
+        let target_contents = fs::read_to_string(target_file)
+            .map_err(|e| format!("Failed to read target file: {}", e))?;
         
-        self.goodreads_rows = get_goodreads_rows(&goodreads_contents);
+        // Validate target file has required columns
+        validate_file(self.target, &target_contents)?;
+        
+        match self.target {
+            Target::Goodreads => {
+                self.goodreads_rows = get_goodreads_rows(&target_contents);
+            }
+            Target::Hardcover => {
+                self.hardcover_rows = get_hardcover_rows(&target_contents);
+            }
+        }
+        
         self.progress = 50;
         self.status = AppStatus::LoadingStorygraph;
         
+        // Load Storygraph file
         let storygraph_contents = fs::read_to_string(sg_file)
             .map_err(|e| format!("Failed to read Storygraph file: {}", e))?;
         
         self.storygraph_rows = get_storygraph_rows(&storygraph_contents);
+        
+        // Also parse as StringRecords for Hardcover mode
+        if let Target::Hardcover = self.target {
+            self.storygraph_csv = Some(StorygraphCsv::from_string(&storygraph_contents)?);
+        }
+        
         self.progress = 75;
         
-        self.fuzzy_matches = find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 200);
+        // Find fuzzy matches based on mode
+        self.fuzzy_matches = match self.target {
+            Target::Goodreads => find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 200),
+            Target::Hardcover => find_fuzzy_matches(&self.hardcover_rows, &self.storygraph_rows, 200),
+        };
         
         self.progress = 100;
         
@@ -199,8 +264,11 @@ impl App {
             self.status = AppStatus::Complete;
             self.screen = Screen::DuplicateReview;
         } else {
-            self.export_rows = find_missing_books(self.goodreads_rows.clone(), self.storygraph_rows.clone());
-            self.output_file = Some(generate_output_filename());
+            self.export_rows = match self.target {
+                Target::Goodreads => find_missing_books(self.goodreads_rows.clone(), self.storygraph_rows.clone()),
+                Target::Hardcover => find_hardcover_missing_books(self.hardcover_rows.clone(), self.storygraph_rows.clone()),
+            };
+            self.output_file = Some(generate_output_filename_with_mode(self.target));
             self.status = AppStatus::Complete;
             self.screen = Screen::Results;
         }
@@ -211,7 +279,25 @@ impl App {
     pub fn save_results(&mut self) -> Result<(), String> {
         let output_file = self.output_file.as_ref().ok_or("No output file specified")?;
         
-        save_export(&self.export_rows, output_file)?;
+        match self.target {
+            Target::Goodreads => {
+                save_export(&self.export_rows, output_file)?;
+            }
+            Target::Hardcover => {
+                if let Some(ref storygraph_csv) = self.storygraph_csv {
+                    // Get the actual source indices from the export rows
+                    let source_indices: Vec<usize> = self.export_rows
+                        .iter()
+                        .filter(|row| row.selected)
+                        .map(|row| row.source_index)
+                        .collect();
+                    
+                    save_hardcover_export(storygraph_csv, &source_indices, output_file)?;
+                } else {
+                    return Err("Storygraph CSV data not loaded".to_string());
+                }
+            }
+        }
         
         self.message = format!("Saved to {}", output_file);
         self.status = AppStatus::Complete;
@@ -232,7 +318,18 @@ impl App {
     }
     
     pub fn go_back(&mut self) {
-        self.screen = Screen::FileSelection;
+        if self.screen == Screen::FileSelection {
+            // Going back to mode selection
+            self.screen = Screen::ModeSelection;
+            self.target_file = None;
+            self.storygraph_file = None;
+            self.goodreads_rows.clear();
+            self.hardcover_rows.clear();
+            self.storygraph_rows.clear();
+            self.storygraph_csv = None;
+        } else {
+            self.screen = Screen::FileSelection;
+        }
         self.status = AppStatus::Idle;
         self.progress = 0;
     }
@@ -318,8 +415,8 @@ impl App {
         self.current_match_index = 0;
     }
     
-    pub fn get_selected_goodreads_file(&self) -> Option<&str> {
-        self.goodreads_file.as_deref()
+    pub fn get_selected_target_file(&self) -> Option<&str> {
+        self.target_file.as_deref()
     }
     
     pub fn get_selected_storygraph_file(&self) -> Option<&str> {

@@ -8,6 +8,10 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 app.clear_error();
             } else if app.screen == Screen::Results {
                 app.go_back();
+            } else if app.screen == Screen::FileSelection {
+                app.go_back();
+            } else if app.screen == Screen::ModeSelection {
+                app.running = false;
             } else {
                 app.running = false;
             }
@@ -33,6 +37,9 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Enter => {
             match app.screen {
+                Screen::ModeSelection => {
+                    app.select_mode();
+                }
                 Screen::FileSelection => {
                     app.select_file();
                 }
@@ -49,6 +56,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Down => {
             match app.screen {
+                Screen::ModeSelection => app.move_mode_selection_down(),
                 Screen::FileSelection | Screen::Results => app.move_selection_down(),
                 Screen::DuplicateReview => app.next_match(),
                 _ => {}
@@ -56,6 +64,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Up => {
             match app.screen {
+                Screen::ModeSelection => app.move_mode_selection_up(),
                 Screen::FileSelection | Screen::Results => app.move_selection_up(),
                 Screen::DuplicateReview => app.previous_match(),
                 _ => {}
