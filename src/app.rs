@@ -1,4 +1,4 @@
-use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows, save_export, save_hardcover_export, validate_file};
+use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows_with_indices, save_export, save_hardcover_export, selected_source_indices, validate_file};
 use std::collections::HashMap;
 use ratatui::widgets::ListState;
 use std::fs;
@@ -49,6 +49,9 @@ pub struct App {
     pub goodreads_rows: Vec<GoodreadsRow>,
     pub hardcover_rows: Vec<HardcoverRow>,
     pub storygraph_rows: Vec<StorygraphRow>,
+    /// Raw Storygraph record index for each entry in storygraph_rows
+    /// (position in the unfiltered CSV, matching StorygraphCsv::records)
+    pub storygraph_raw_indices: Vec<usize>,
     pub storygraph_csv: Option<StorygraphCsv>,
     
     // Results
@@ -89,6 +92,7 @@ impl Default for App {
             goodreads_rows: Vec::new(),
             hardcover_rows: Vec::new(),
             storygraph_rows: Vec::new(),
+            storygraph_raw_indices: Vec::new(),
             storygraph_csv: None,
             export_rows: Vec::new(),
             output_file: None,
@@ -238,11 +242,13 @@ impl App {
         self.progress = 50;
         self.status = AppStatus::LoadingStorygraph;
         
-        // Load Storygraph file
+        // Load Storygraph file, keeping raw record indices for export
         let storygraph_contents = fs::read_to_string(sg_file)
             .map_err(|e| format!("Failed to read Storygraph file: {}", e))?;
         
-        self.storygraph_rows = get_storygraph_rows(&storygraph_contents);
+        let indexed_sg_rows = get_storygraph_rows_with_indices(&storygraph_contents);
+        self.storygraph_raw_indices = indexed_sg_rows.iter().map(|(idx, _)| *idx).collect();
+        self.storygraph_rows = indexed_sg_rows.into_iter().map(|(_, row)| row).collect();
         
         // Also parse as StringRecords for Hardcover mode
         if let Target::Hardcover = self.target {
@@ -264,16 +270,35 @@ impl App {
             self.status = AppStatus::Complete;
             self.screen = Screen::DuplicateReview;
         } else {
-            self.export_rows = match self.target {
-                Target::Goodreads => find_missing_books(self.goodreads_rows.clone(), self.storygraph_rows.clone()),
-                Target::Hardcover => find_hardcover_missing_books(self.hardcover_rows.clone(), self.storygraph_rows.clone()),
-            };
+            self.export_rows = self.find_missing_rows_filtered(|_| true);
             self.output_file = Some(generate_output_filename_with_mode(self.target));
             self.status = AppStatus::Complete;
             self.screen = Screen::Results;
         }
         
         Ok(())
+    }
+    
+    /// Build export rows from storygraph_rows, skipping the given cleaned-list
+    /// indices. Respects the current target mode and preserves raw record
+    /// indices in source_index for Hardcover exports.
+    fn find_missing_rows_filtered<F: Fn(usize) -> bool>(&self, keep: F) -> Vec<ExportRow> {
+        match self.target {
+            Target::Goodreads => {
+                let filtered: Vec<StorygraphRow> = self.storygraph_rows.iter().enumerate()
+                    .filter(|(idx, _)| keep(*idx))
+                    .map(|(_, row)| row.clone())
+                    .collect();
+                find_missing_books(self.goodreads_rows.clone(), filtered)
+            }
+            Target::Hardcover => {
+                let filtered: Vec<(usize, StorygraphRow)> = self.storygraph_rows.iter().enumerate()
+                    .filter(|(idx, _)| keep(*idx))
+                    .map(|(idx, row)| (self.storygraph_raw_indices[idx], row.clone()))
+                    .collect();
+                find_hardcover_missing_books(self.hardcover_rows.clone(), filtered)
+            }
+        }
     }
     
     pub fn save_results(&mut self) -> Result<(), String> {
@@ -285,13 +310,7 @@ impl App {
             }
             Target::Hardcover => {
                 if let Some(ref storygraph_csv) = self.storygraph_csv {
-                    // Get the actual source indices from the export rows
-                    let source_indices: Vec<usize> = self.export_rows
-                        .iter()
-                        .filter(|row| row.selected)
-                        .map(|row| row.source_index)
-                        .collect();
-                    
+                    let source_indices = selected_source_indices(&self.export_rows);
                     save_hardcover_export(storygraph_csv, &source_indices, output_file)?;
                 } else {
                     return Err("Storygraph CSV data not loaded".to_string());
@@ -326,6 +345,7 @@ impl App {
             self.goodreads_rows.clear();
             self.hardcover_rows.clear();
             self.storygraph_rows.clear();
+            self.storygraph_raw_indices.clear();
             self.storygraph_csv = None;
         } else {
             self.screen = Screen::FileSelection;
@@ -400,15 +420,8 @@ impl App {
             }
         }
         
-        let mut filtered_sg_rows = Vec::new();
-        for (idx, sg_row) in self.storygraph_rows.iter().enumerate() {
-            if !sg_indices_to_skip.contains(&idx) {
-                filtered_sg_rows.push(sg_row.clone());
-            }
-        }
-        
-        self.export_rows = find_missing_books(self.goodreads_rows.clone(), filtered_sg_rows);
-        self.output_file = Some(generate_output_filename());
+        self.export_rows = self.find_missing_rows_filtered(|idx| !sg_indices_to_skip.contains(&idx));
+        self.output_file = Some(generate_output_filename_with_mode(self.target));
         self.screen = Screen::Results;
         self.fuzzy_matches.clear();
         self.resolutions.clear();

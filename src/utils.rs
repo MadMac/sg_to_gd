@@ -20,6 +20,13 @@ impl Target {
             Target::Hardcover => "hardcover",
         }
     }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Target::Goodreads => "Goodreads",
+            Target::Hardcover => "Hardcover",
+        }
+    }
 }
 
 // Trait for shared book matching logic
@@ -157,19 +164,6 @@ impl ExportRow {
             source_index,
         }
     }
-    
-    /// Backward compatible constructor with default source_index = 0
-    #[allow(dead_code)]
-    pub fn new_simple(isbn: String, bookshelf: String, title: Option<String>, author: Option<String>) -> Self {
-        ExportRow {
-            isbn,
-            bookshelf,
-            title,
-            author,
-            selected: true,
-            source_index: 0,
-        }
-    }
 }
 
 pub fn clean_isbn_from_str<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -194,12 +188,21 @@ pub fn get_goodreads_rows(contents: &str) -> Vec<GoodreadsRow> {
 }
 
 pub fn get_storygraph_rows(contents: &str) -> Vec<StorygraphRow> {
+    get_storygraph_rows_with_indices(contents)
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect()
+}
+
+/// Parse Storygraph rows, pairing each cleaned row with its raw record index:
+/// the row's position in the unfiltered CSV, matching StorygraphCsv::records.
+pub fn get_storygraph_rows_with_indices(contents: &str) -> Vec<(usize, StorygraphRow)> {
     let mut sg_reader = csv::Reader::from_reader(contents.as_bytes());
-    let mut cleaned_storygraph_rows: Vec<StorygraphRow> = Vec::new();
-    for result in sg_reader.deserialize() {
+    let mut cleaned_storygraph_rows: Vec<(usize, StorygraphRow)> = Vec::new();
+    for (raw_index, result) in sg_reader.deserialize().enumerate() {
         let record: StorygraphRow = result.unwrap();
         if record.isbn.len() > 0 && record.read_status.len() > 0 && record.read_status == "to-read" {
-            cleaned_storygraph_rows.push(record);
+            cleaned_storygraph_rows.push((raw_index, record));
         }
     }
     cleaned_storygraph_rows
@@ -240,16 +243,6 @@ pub fn book_already_exists<T: TargetBook>(target_rows: &[T], sg_row: &Storygraph
     }
     
     false
-}
-
-/// Check if a Storygraph book already exists in Goodreads by ISBN or by title similarity
-pub fn book_already_exists_in_goodreads(gd_rows: &[GoodreadsRow], sg_row: &StorygraphRow) -> bool {
-    book_already_exists(gd_rows, sg_row)
-}
-
-/// Check if a Storygraph book already exists in Hardcover by ISBN or by title similarity
-pub fn book_already_exists_in_hardcover(hc_rows: &[HardcoverRow], sg_row: &StorygraphRow) -> bool {
-    book_already_exists(hc_rows, sg_row)
 }
 
 pub fn find_fuzzy_matches<T: TargetBook>(
@@ -294,48 +287,41 @@ pub fn find_fuzzy_matches<T: TargetBook>(
     matches
 }
 
-pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {
+/// Shared logic: find Storygraph books missing from the target library.
+/// Each sg row carries its raw Storygraph record index, used as the export's source_index.
+fn find_missing_rows<T: TargetBook>(
+    target_rows: &[T],
+    sg_rows: Vec<(usize, StorygraphRow)>,
+) -> Vec<ExportRow> {
     let mut export_rows = Vec::new();
     
-    for (idx, sg_row) in sg_rows.into_iter().enumerate() {
-        // Check if book already exists in Goodreads by ISBN or title
-        if book_already_exists_in_goodreads(&gd_rows, &sg_row) {
+    for (source_index, sg_row) in sg_rows {
+        // Check if book already exists in the target by ISBN or title
+        if book_already_exists(target_rows, &sg_row) {
             continue;
         }
         
-        let new_row = ExportRow::new(
+        export_rows.push(ExportRow::new(
             sg_row.isbn.clone(),
             "to-read".to_string(),
             sg_row.title.clone(),
             sg_row.author.clone(),
-            idx,
-        );
-        export_rows.push(new_row);
+            source_index,
+        ));
     }
     
     export_rows
 }
 
-pub fn find_hardcover_missing_books(hc_rows: Vec<HardcoverRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {
-    let mut export_rows = Vec::new();
-    
-    for (idx, sg_row) in sg_rows.into_iter().enumerate() {
-        // Check if book already exists in Hardcover by ISBN or title
-        if book_already_exists_in_hardcover(&hc_rows, &sg_row) {
-            continue;
-        }
-        
-        let new_row = ExportRow::new(
-            sg_row.isbn.clone(),
-            "to-read".to_string(),
-            sg_row.title.clone(),
-            sg_row.author.clone(),
-            idx,
-        );
-        export_rows.push(new_row);
-    }
-    
-    export_rows
+pub fn find_missing_books(gd_rows: Vec<GoodreadsRow>, sg_rows: Vec<StorygraphRow>) -> Vec<ExportRow> {
+    let indexed_rows = sg_rows.into_iter().enumerate().collect();
+    find_missing_rows(&gd_rows, indexed_rows)
+}
+
+/// sg_rows must be paired with raw record indices (get_storygraph_rows_with_indices),
+/// since source_index is used to select records from the full Storygraph CSV on export.
+pub fn find_hardcover_missing_books(hc_rows: Vec<HardcoverRow>, sg_rows: Vec<(usize, StorygraphRow)>) -> Vec<ExportRow> {
+    find_missing_rows(&hc_rows, sg_rows)
 }
 
 pub fn get_hardcover_rows(contents: &str) -> Vec<HardcoverRow> {
@@ -380,16 +366,18 @@ struct SimpleExportRow {
     bookshelf: String,
 }
 
-pub fn generate_output_filename() -> String {
-    let today = Local::now().date_naive();
-    let formatted_date = today.format("%Y-%m-%d").to_string();
-    format!("export_{}.csv", formatted_date)
-}
-
 pub fn generate_output_filename_with_mode(target: Target) -> String {
     let today = Local::now().date_naive();
     let formatted_date = today.format("%Y-%m-%d").to_string();
     format!("export_{}_{}.csv", target.as_str(), formatted_date)
+}
+
+/// Collect the raw source indices of the selected export rows
+pub fn selected_source_indices(rows: &[ExportRow]) -> Vec<usize> {
+    rows.iter()
+        .filter(|r| r.selected)
+        .map(|r| r.source_index)
+        .collect()
 }
 
 /// Storygraph CSV data with headers and records for full format preservation
@@ -458,27 +446,35 @@ pub fn get_csv_files_in_directory(dir: &str) -> Vec<String> {
     files
 }
 
-/// Validate that a CSV file has the required headers for a given target
+/// Validate that a CSV file has the required headers for a given target.
+/// Required columns plus at least one column from an OR group must be present.
 pub fn validate_file(target: Target, contents: &str) -> Result<(), String> {
     let mut reader = csv::Reader::from_reader(contents.as_bytes());
     let headers = reader.headers().map_err(|e| e.to_string())?;
     
-    let required_headers = match target {
-        Target::Goodreads => vec!["Title", "ISBN", "ISBN13"],
-        Target::Hardcover => vec!["Title", "Author", "ISBN 10", "ISBN 13"],
+    let has = |column: &str| headers.iter().any(|h| h == column);
+    
+    let (required, either): (&[&str], &[&str]) = match target {
+        Target::Goodreads => (&["Title"], &["ISBN", "ISBN13"]),
+        Target::Hardcover => (&["Title", "Author"], &["ISBN 10", "ISBN 13"]),
     };
     
-    for required in required_headers {
-        if !headers.iter().any(|h| h == required) {
-            return Err(format!(
-                "File does not appear to be a valid {} CSV. Missing required column: {}",
-                match target {
-                    Target::Goodreads => "Goodreads",
-                    Target::Hardcover => "Hardcover",
-                },
-                required
-            ));
-        }
+    let mut missing: Vec<String> = required
+        .iter()
+        .filter(|column| !has(column))
+        .map(|column| column.to_string())
+        .collect();
+    
+    if !either.iter().any(|column| has(column)) {
+        missing.push(either.join(" or "));
+    }
+    
+    if !missing.is_empty() {
+        return Err(format!(
+            "File does not appear to be a valid {} CSV. Missing required column(s): {}",
+            target.display_name(),
+            missing.join(", ")
+        ));
     }
     
     Ok(())

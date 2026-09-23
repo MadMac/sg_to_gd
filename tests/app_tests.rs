@@ -124,9 +124,9 @@ fn test_app_move_selection_up_file_selection() {
 fn test_app_move_selection_down_results() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
-        ExportRow::new_simple("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
+        ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -139,9 +139,9 @@ fn test_app_move_selection_down_results() {
 fn test_app_move_selection_up_results() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
-        ExportRow::new_simple("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
+        ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string()), 0),
     ];
     app.results_list_state.select(Some(2));
     app.screen = Screen::Results;
@@ -158,8 +158,8 @@ fn test_app_move_selection_up_results() {
 fn test_app_toggle_book_selection() {
     let mut app = App::new();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -438,6 +438,65 @@ fn test_app_apply_resolutions_and_continue() {
     assert!(app.fuzzy_matches.is_empty());
     assert!(app.resolutions.is_empty());
     assert_eq!(app.current_match_index, 0);
+}
+
+#[test]
+fn test_app_apply_resolutions_hardcover_mode() {
+    let mut app = App::new();
+    app.target = Target::Hardcover;
+    
+    // Book One already exists in Hardcover by ISBN
+    app.hardcover_rows = vec![
+        HardcoverRow {
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+            isbn: "1111111111".to_string(),
+            isbn13: String::new(),
+        }
+    ];
+    
+    // Cleaned Storygraph rows with raw record positions 4 and 7
+    app.storygraph_rows = vec![
+        StorygraphRow {
+            isbn: "1111111111".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+        },
+        StorygraphRow {
+            isbn: "2222222222".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Two".to_string()),
+            author: Some("Author Two".to_string()),
+        }
+    ];
+    app.storygraph_raw_indices = vec![4, 7];
+    
+    // A fuzzy match on the Storygraph copy of Book One, resolved as KeepBoth
+    app.fuzzy_matches = vec![
+        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 }
+    ];
+    app.resolutions.insert(0, DuplicateResolution::KeepBoth);
+    
+    app.apply_resolutions_and_continue();
+    
+    assert_eq!(app.screen, Screen::Results);
+    
+    // The match is kept, but Book One is still excluded because it exists in
+    // Hardcover by ISBN. If the mode were ignored, empty goodreads_rows would
+    // have let both books through.
+    assert_eq!(app.export_rows.len(), 1);
+    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    // source_index must be the raw record position, not the cleaned-list position
+    assert_eq!(app.export_rows[0].source_index, 7);
+    
+    // Filename must include the mode
+    let output_file = app.output_file.expect("output file set");
+    assert!(output_file.starts_with("export_hardcover_"));
+    assert!(output_file.ends_with(".csv"));
+    
+    assert!(app.fuzzy_matches.is_empty());
+    assert!(app.resolutions.is_empty());
 }
 
 // ============================================================================

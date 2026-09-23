@@ -28,7 +28,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
             }
         }
         KeyCode::Char('b') => {
-            if app.screen == Screen::Results {
+            if app.screen == Screen::Results || app.screen == Screen::FileSelection {
                 app.go_back();
             }
         }

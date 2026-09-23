@@ -101,12 +101,15 @@ fn test_handle_key_b_goes_back_from_results() {
 }
 
 #[test]
-fn test_handle_key_b_no_effect_from_file_selection() {
+fn test_handle_key_b_goes_back_from_file_selection() {
     let mut app = create_test_app();
     app.screen = Screen::FileSelection;
     handle_key(&mut app, KeyCode::Char('b'));
-    // Should still be on FileSelection (no change)
-    assert_eq!(app.screen, Screen::FileSelection);
+    // 'b' is advertised in the status bar; it returns to mode selection
+    assert_eq!(app.screen, Screen::ModeSelection);
+    // Selections are cleared when going back
+    assert!(app.target_file.is_none());
+    assert!(app.storygraph_file.is_none());
 }
 
 // ============================================================================
@@ -129,7 +132,7 @@ fn test_handle_key_enter_selects_file() {
 fn test_handle_key_enter_toggles_book() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -184,8 +187,8 @@ fn test_handle_key_down_file_selection() {
 fn test_handle_key_down_results() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
@@ -227,8 +230,8 @@ fn test_handle_key_up_file_selection() {
 fn test_handle_key_up_results() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
-        ExportRow::new_simple("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
+        ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
     app.results_list_state.select(Some(1));
     app.screen = Screen::Results;
@@ -276,7 +279,7 @@ fn test_handle_key_tab_switches_selection() {
 fn test_handle_key_space_toggles_book() {
     let mut app = create_test_app();
     app.export_rows = vec![
-        ExportRow::new_simple("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string())),
+        ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
