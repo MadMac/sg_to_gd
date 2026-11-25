@@ -490,18 +490,6 @@ impl App {
         }
     }
 
-    /// API resolutions that change the export (shelf hits), in review order.
-    /// Rows that already have fuzzy matches are excluded here — they appear as
-    /// fuzzy review items with the API suggestion pre-set and evidence shown.
-    pub fn shelf_hit_items(&self) -> Vec<&ApiResolution> {
-        let fuzzy_sgs: HashSet<usize> =
-            self.fuzzy_matches.iter().map(|m| m.storygraph_index).collect();
-        self.api_resolutions
-            .iter()
-            .filter(|r| r.kind == ResolutionKind::ShelfHit && !fuzzy_sgs.contains(&r.sg_index))
-            .collect()
-    }
-
     /// API resolutions that need a review row: shelf hits, plus any resolution
     /// with a planned write action (e.g. an add on a catalog hit). Rows with
     /// fuzzy matches are excluded (they appear as fuzzy review items).
@@ -820,21 +808,22 @@ impl App {
             }
         }
 
-        // API shelf-hit items (pre-seeded with the API suggestion; the user can
-        // override each one in the review).
-        let shelf_hits: Vec<usize> = self
-            .shelf_hit_items()
-            .into_iter()
-            .map(|r| r.sg_index)
-            .collect();
-        for (i, sg_idx) in shelf_hits.iter().enumerate() {
+        // API review items (pre-seeded with the API suggestion; the user can
+        // override each one in the review). Verdicts are keyed by position in
+        // the full review list (shelf hits plus planned-action rows) — the
+        // same positions set_resolution_at writes — so iterate that list and
+        // apply each shelf hit's verdict from its own review slot.
+        for (i, r) in self.api_review_items().iter().enumerate() {
+            if r.kind != ResolutionKind::ShelfHit {
+                continue;
+            }
             let verdict = self
                 .api_verdicts
                 .get(&i)
                 .copied()
                 .unwrap_or(DuplicateResolution::SkipStorygraph);
             if verdict == DuplicateResolution::SkipStorygraph {
-                sg_indices_to_skip.push(*sg_idx);
+                sg_indices_to_skip.push(r.sg_index);
             }
         }
 

@@ -1000,3 +1000,142 @@ fn test_apply_resolutions_add_toggled_off_keeps_row_in_export() {
     assert_eq!(app.export_rows.len(), 1, "row stays in the CSV export");
     assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
 }
+
+// ============================================================================
+// Mixed review rows: planned adds and shelf hits must each read their own
+// verdict at their own review-slot position (regression: the continue path
+// read shelf-hit verdicts at shelf-hit-only positions while the review UI
+// writes them at full review-list positions)
+// ============================================================================
+
+fn app_with_add_and_shelf_hit(add_first: bool) -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut app = App::new();
+    app.target = Target::Hardcover;
+    app.hardcover_rows = vec![HardcoverRow {
+        title: Some("Book One".to_string()),
+        author: Some("Author One".to_string()),
+        isbn: "1111111111".to_string(),
+        isbn13: String::new(),
+    }];
+    app.storygraph_rows = vec![
+        StorygraphRow { isbn: "1111111111".to_string(), read_status: "to-read".to_string(), title: Some("Book One".to_string()), author: Some("Author One".to_string()) },
+        StorygraphRow { isbn: "2222222222".to_string(), read_status: "to-read".to_string(), title: Some("Book Two".to_string()), author: Some("Author Two".to_string()) },
+        StorygraphRow { isbn: "3333333333".to_string(), read_status: "to-read".to_string(), title: Some("Book Three".to_string()), author: Some("Author Three".to_string()) },
+    ];
+    app.storygraph_raw_indices = vec![0, 1, 2];
+    // Book One is in the Hardcover CSV; Book Two is a shelf hit; Book Three is a
+    // catalog hit with a planned add. Review order is chosen by the caller.
+    let add = catalog_hit_resolution_with_add(2, "3333333333");
+    let shelf = shelf_hit_resolution(1, "2222222222");
+    app.api_resolutions = if add_first { vec![add, shelf] } else { vec![shelf, add] };
+    app.api_ran = true;
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_write_fake_hardcover(record.clone());
+    app.api_override = Some(("test-token".to_string(), endpoint));
+    (app, record)
+}
+
+#[test]
+fn test_apply_resolutions_add_row_verdict_does_not_leak_into_shelf_hit() {
+    // review slot 0 = planned add (verdict Keep), slot 1 = shelf hit (verdict Skip)
+    let (mut app, rec) = app_with_add_and_shelf_hit(true);
+    app.set_resolution_at(0, DuplicateResolution::KeepBoth);
+    app.set_resolution_at(1, DuplicateResolution::SkipStorygraph);
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::Results);
+    let reqs = rec.lock().unwrap().clone();
+    assert!(reqs.iter().any(|r| r.contains("insert_user_books_one")), "the add was applied");
+    // Book Three excluded (added via API); Book Two excluded by its OWN Skip verdict
+    assert!(
+        app.export_rows.is_empty(),
+        "shelf hit must not leak into the export: {:?}",
+        app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_apply_resolutions_add_skip_verdict_does_not_drop_shelf_hit() {
+    // review slot 0 = planned add (verdict Skip), slot 1 = shelf hit (verdict Keep)
+    let (mut app, _rec) = app_with_add_and_shelf_hit(true);
+    app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
+    app.set_resolution_at(1, DuplicateResolution::KeepBoth);
+    app.apply_resolutions_and_continue();
+    // the shelf hit keeps its own Keep verdict -> Book Two is exported;
+    // Book Three is still excluded (the add applied — adds are gated by their
+    // own toggle, not by the row verdict)
+    assert_eq!(app.export_rows.len(), 1, "only the shelf hit is exported: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+}
+
+#[test]
+fn test_apply_resolutions_shelf_hit_first_still_aligned() {
+    // review slot 0 = shelf hit (Skip), slot 1 = planned add — the aligned order
+    let (mut app, _rec) = app_with_add_and_shelf_hit(false);
+    app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
+    app.set_resolution_at(1, DuplicateResolution::KeepBoth);
+    app.apply_resolutions_and_continue();
+    assert!(app.export_rows.is_empty(), "shelf hit skipped, add applied: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_apply_resolutions_mixed_fuzzy_adds_shelf_hits_each_row_gets_own_verdict() {
+    // Full mix: one fuzzy match, two planned adds, two shelf hits, interleaved.
+    let mut app = App::new();
+    app.target = Target::Hardcover;
+    app.hardcover_rows = vec![HardcoverRow {
+        title: Some("Book One".to_string()),
+        author: Some("Author One".to_string()),
+        isbn: "1111111111".to_string(),
+        isbn13: String::new(),
+    }];
+    let mk = |isbn: &str, title: &str| StorygraphRow {
+        isbn: isbn.to_string(),
+        read_status: "to-read".to_string(),
+        title: Some(title.to_string()),
+        author: Some("Auth".to_string()),
+    };
+    app.storygraph_rows = vec![
+        mk("1111111111", "Book One"),   // 0: in the Hardcover CSV
+        mk("2222222222", "Book Two"),   // 1: shelf hit
+        mk("3333333333", "Book Three"), // 2: catalog hit + add
+        mk("4444444444", "Book Four"),  // 3: shelf hit
+        mk("5555555555", "Book Five"),  // 4: fuzzy match
+        mk("6666666666", "Book Six"),   // 5: catalog hit + add
+    ];
+    app.storygraph_raw_indices = vec![0, 1, 2, 3, 4, 5];
+    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 4, target_index: 0, similarity_score: 95.0 }];
+    // interleaved review items: add, shelf hit, add, shelf hit (distinct Books)
+    let mut add_six = catalog_hit_resolution_with_add(5, "6666666666");
+    if let PlanAction::Add { book_id, .. } = &mut add_six.plan[0] {
+        *book_id = 43; // a different Book, so both inserts go through
+    }
+    app.api_resolutions = vec![
+        catalog_hit_resolution_with_add(2, "3333333333"),
+        shelf_hit_resolution(1, "2222222222"),
+        add_six,
+        shelf_hit_resolution(3, "4444444444"),
+    ];
+    app.api_ran = true;
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_write_fake_hardcover(record.clone());
+    app.api_override = Some(("test-token".to_string(), endpoint));
+
+    // virtual review order: fuzzy (0), then api items (1..4). Each verdict set
+    // through the same entry point the key handler uses.
+    app.set_resolution_at(0, DuplicateResolution::KeepBoth);       // fuzzy Book Five: keep
+    app.set_resolution_at(1, DuplicateResolution::KeepBoth);       // add Book Three
+    app.set_resolution_at(2, DuplicateResolution::SkipStorygraph); // shelf hit Book Two: skip
+    app.set_resolution_at(3, DuplicateResolution::KeepBoth);       // add Book Six
+    app.set_resolution_at(4, DuplicateResolution::KeepBoth);       // shelf hit Book Four: keep
+    app.apply_resolutions_and_continue();
+
+    let titles: Vec<_> = app.export_rows.iter().map(|r| r.title.clone()).collect();
+    assert_eq!(
+        titles,
+        vec![Some("Book Four".to_string()), Some("Book Five".to_string())],
+        "shelf hit kept + fuzzy kept exported; skipped shelf hit and both added rows excluded: {:?}",
+        titles
+    );
+    let inserts = record.lock().unwrap().iter().filter(|r| r.contains("insert_user_books_one")).count();
+    assert_eq!(inserts, 2, "both adds applied: {} inserts", inserts);
+}

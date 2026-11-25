@@ -289,9 +289,13 @@ pub fn write_audit_rows(outcome: &WriteOutcome) -> Vec<AuditRow> {
                 user_book_id,
                 from_edition_id,
                 to_edition_id,
-                result: match &r.error {
-                    None => "applied".to_string(),
-                    Some(e) => format!("failed: {}", e),
+                result: if r.skipped_duplicate {
+                    "skipped: already added earlier in this run".to_string()
+                } else {
+                    match &r.error {
+                        None => "applied".to_string(),
+                        Some(e) => format!("failed: {}", e),
+                    }
                 },
             }
         })
@@ -702,6 +706,9 @@ pub struct WriteResult {
     pub error: Option<String>,
     /// For successful adds: the new shelf entry's id returned by the API.
     pub new_user_book_id: Option<i64>,
+    /// True when an add was deduplicated (the Book was already inserted earlier
+    /// in this run): handled for the CSV export, but not applied and not failed.
+    pub skipped_duplicate: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -781,6 +788,7 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
             ok,
             error,
             new_user_book_id: new_id,
+            skipped_duplicate: false,
         };
         if writes_disabled {
             out.skipped += 1;
@@ -797,7 +805,9 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
             // Already added earlier in this run: no second insert, but the
             // row is still handled (excluded from the CSV export).
             out.skipped += 1;
-            out.results.push(result_for(true, None, None));
+            let mut r = result_for(true, None, None);
+            r.skipped_duplicate = true;
+            out.results.push(r);
             continue;
         }
         // One match on the action kind; adds also yield the new shelf entry id.

@@ -698,6 +698,34 @@ fn test_apply_writes_add_dedups_by_book_and_failed_add_stays_exportable() {
 }
 
 #[test]
+fn test_apply_writes_duplicate_add_audit_reads_skipped_not_applied() {
+    let api = FakeApi::new();
+    // two Storygraph rows resolving to the same Book both carry an Add plan
+    let planned = vec![
+        PlannedAction { sg_index: 0, title: "T".to_string(), isbn: "1".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
+        PlannedAction { sg_index: 1, title: "T".to_string(), isbn: "2".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
+    ];
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 1, "one insert per Book per run");
+    assert_eq!(wo.applied, 1);
+    assert_eq!(wo.skipped, 1);
+
+    let rows = write_audit_rows(&wo);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "add_user_book");
+    assert_eq!(rows[0].result, "applied", "first insert is applied");
+    assert_eq!(rows[0].user_book_id, "9042", "audit records the new shelf entry id");
+    assert_eq!(rows[1].kind, "add_user_book");
+    assert_ne!(rows[1].result, "applied", "deduplicated row must not read as applied: {}", rows[1].result);
+    assert!(!rows[1].result.starts_with("failed"), "a dedup skip is not a failure: {}", rows[1].result);
+    assert!(rows[1].result.contains("skipped"), "audit reads as skipped: {}", rows[1].result);
+    assert_eq!(rows[1].user_book_id, "", "no shelf entry was created for the duplicate");
+
+    // both rows are still excluded from the CSV export
+    assert_eq!(wo.added_sg_indices(), vec![0, 1]);
+}
+
+#[test]
 fn test_dedup_happens_even_without_target_edition() {
     let mut api = FakeApi::new();
     // resolved via search, but no catalog edition carries the Storygraph ISBN
