@@ -153,6 +153,19 @@ pub fn resolve<T: TargetBook>(
     sg_rows: &[StorygraphRow],
     fuzzy_matches: &[FuzzyMatch],
 ) -> ResolveOutcome {
+    resolve_with_progress(api, target_rows, sg_rows, fuzzy_matches, &|_done, _total, _reqs| {})
+}
+
+/// Same as `resolve`, but reports progress: `progress(done, total, requests)`
+/// where `done`/`total` count resolved Storygraph rows (total = number of ISBN
+/// misses) and `requests` is the API request count so far.
+pub fn resolve_with_progress<T: TargetBook>(
+    api: &dyn HardcoverApi,
+    target_rows: &[T],
+    sg_rows: &[StorygraphRow],
+    fuzzy_matches: &[FuzzyMatch],
+    progress: &dyn Fn(usize, usize, u64),
+) -> ResolveOutcome {
     let mut outcome = ResolveOutcome::default();
 
     // Trigger: ISBN misses. Ambiguous fuzzy matches are a subset of these
@@ -163,6 +176,8 @@ pub fn resolve<T: TargetBook>(
     if misses.is_empty() {
         return outcome; // lazy: no triggers, no API calls at all
     }
+    let total = misses.len();
+    progress(0, total, api.request_count());
     let ambiguous: HashMap<usize, usize> = {
         let mut counts: HashMap<usize, usize> = HashMap::new();
         for m in fuzzy_matches {
@@ -208,6 +223,8 @@ pub fn resolve<T: TargetBook>(
             );
         }
     }
+    progress(resolved_book.len(), total, api.request_count());
+    let mut processed = resolved_book.len();
     for &i in &misses {
         if resolved_book.contains_key(&i) {
             continue;
@@ -240,6 +257,8 @@ pub fn resolve<T: TargetBook>(
         if let Some(hit) = hits.iter().find(|h| verifies(&isbn, title.as_str(), author.as_str(), h)) {
             resolved_book.insert(i, (hit.book_id, hit.slug.clone(), None));
         }
+        processed += 1;
+        progress(processed, total, api.request_count());
     }
 
     // Live shelf check, fetched once, only because triggers exist.
@@ -253,6 +272,7 @@ pub fn resolve<T: TargetBook>(
 
     let shelf_by_book: HashMap<i64, &UserBook> =
         shelf.iter().map(|ub| (ub.book_id, ub)).collect();
+    progress(total, total, api.request_count());
 
     for &i in &misses {
         let sg = &sg_rows[i];

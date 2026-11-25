@@ -759,6 +759,10 @@ fn test_process_files_does_not_block_on_slow_api() {
     assert_eq!(app.screen, Screen::Results, "no fuzzy matches -> straight to results");
     assert_eq!(app.api_resolutions.len(), 1);
     assert_eq!(app.api_resolutions[0].kind, ResolutionKind::Unresolved);
+    // progress counters were reported and reached the total
+    let (done, total, reqs) = app.api_progress.as_ref().unwrap().snapshot();
+    assert_eq!((done, total), (1, 1));
+    assert!(reqs >= 3, "batch + searches + shelf fetch: {}", reqs);
 }
 
 #[test]

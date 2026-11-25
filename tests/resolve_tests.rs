@@ -310,6 +310,32 @@ fn test_ambiguous_fuzzy_match_noted_in_evidence() {
 }
 
 #[test]
+fn test_progress_callback_reports_monotonic_steps_to_total() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(100, 42, "9780306406157")]; // batch hit for sg 0
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![
+        sg_row("9780306406157", "The Book", "A. Author"), // resolved by batch
+        sg_row("9780000000002", "Other Book", "B. Author"), // searches -> unresolved
+    ];
+    let events = RefCell::new(Vec::new());
+    let outcome = resolve_with_progress(&api, &hc, &sg, &[], &|done, total, reqs| {
+        events.borrow_mut().push((done, total, reqs));
+    });
+    let ev = events.borrow();
+    assert!(!ev.is_empty());
+    assert_eq!(ev[0].0, 0, "starts at 0");
+    assert!(ev.iter().all(|&(_, t, _)| t == 2), "total is the miss count");
+    let last = *ev.last().unwrap();
+    assert_eq!(last.0, 2, "finishes at total");
+    let dones: Vec<usize> = ev.iter().map(|e| e.0).collect();
+    assert!(dones.windows(2).all(|w| w[0] <= w[1]), "monotonic: {:?}", dones);
+    assert!(last.2 >= 1, "request count reported");
+    drop(ev);
+    assert_eq!(outcome.resolutions.len(), 2);
+}
+
+#[test]
 fn test_audit_rows_shape() {
     let mut api = FakeApi::new();
     api.editions = vec![edition(100, 42, "9780306406157")];

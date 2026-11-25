@@ -3,6 +3,29 @@ use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, Storygraph
 use std::collections::HashMap;
 use ratatui::widgets::ListState;
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Live progress of the background API fallback, shared with the worker thread.
+#[derive(Debug, Default)]
+pub struct ApiProgress {
+    /// Storygraph rows resolved so far
+    pub done: AtomicUsize,
+    /// Total rows to resolve (ISBN misses)
+    pub total: AtomicUsize,
+    /// API requests issued so far
+    pub requests: AtomicU64,
+}
+
+impl ApiProgress {
+    pub fn snapshot(&self) -> (usize, usize, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+            self.requests.load(Ordering::Relaxed),
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppStatus {
@@ -81,6 +104,8 @@ pub struct App {
     /// slow HTTP calls never block rendering.
     pub api_pending: bool,
     pub api_rx: Option<std::sync::mpsc::Receiver<crate::resolve::ResolveOutcome>>,
+    /// Live progress numbers for the status bar while the worker runs.
+    pub api_progress: Option<Arc<ApiProgress>>,
 }
 
 impl Default for App {
@@ -126,6 +151,7 @@ impl Default for App {
             api_override: None,
             api_pending: false,
             api_rx: None,
+            api_progress: None,
         }
     }
 }
@@ -332,6 +358,7 @@ impl App {
         self.resolutions.clear();
         self.api_pending = false;
         self.api_rx = None;
+        self.api_progress = None;
         if self.target == Target::Hardcover && self.api_enabled {
             let token = match &self.api_override {
                 Some((token, _)) => Ok(token.clone()),
@@ -343,15 +370,29 @@ impl App {
                     let sg_rows = self.storygraph_rows.clone();
                     let fuzzy = self.fuzzy_matches.clone();
                     let endpoint_override = self.api_override.as_ref().map(|(_, e)| e.clone());
+                    let progress = Arc::new(ApiProgress::default());
+                    let progress_in_worker = Arc::clone(&progress);
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let api = match &endpoint_override {
                             Some(endpoint) => crate::hardcover_api::HttpHardcoverApi::with_endpoint(token, endpoint),
                             None => crate::hardcover_api::HttpHardcoverApi::new(token),
                         };
-                        let _ = tx.send(crate::resolve::resolve(&api, &hc_rows, &sg_rows, &fuzzy));
+                        let outcome = crate::resolve::resolve_with_progress(
+                            &api,
+                            &hc_rows,
+                            &sg_rows,
+                            &fuzzy,
+                            &|done, total, reqs| {
+                                progress_in_worker.done.store(done, Ordering::Relaxed);
+                                progress_in_worker.total.store(total, Ordering::Relaxed);
+                                progress_in_worker.requests.store(reqs, Ordering::Relaxed);
+                            },
+                        );
+                        let _ = tx.send(outcome);
                     });
                     self.api_rx = Some(rx);
+                    self.api_progress = Some(progress);
                     self.api_pending = true;
                 }
                 Err(e) => {
@@ -528,6 +569,7 @@ impl App {
             self.api_ran = false;
             self.api_pending = false;
             self.api_rx = None;
+            self.api_progress = None;
         } else {
             self.screen = Screen::FileSelection;
         }

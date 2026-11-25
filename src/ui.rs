@@ -629,16 +629,26 @@ fn draw_error(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let status_text = match app.status {
-        AppStatus::Idle => "Ready",
+    let status_text: String = match app.status {
+        AppStatus::Idle => "Ready".to_string(),
         AppStatus::LoadingGoodreads => match app.target {
             Target::Goodreads => "Loading Goodreads...",
             Target::Hardcover => "Loading Hardcover...",
+        }
+        .to_string(),
+        AppStatus::LoadingStorygraph => "Loading Storygraph...".to_string(),
+        AppStatus::ResolvingApi => match &app.api_progress {
+            Some(p) => {
+                let (done, total, reqs) = p.snapshot();
+                format!(
+                    "Resolving via Hardcover API... {}/{} ISBNs checked ({} requests)",
+                    done, total, reqs
+                )
+            }
+            None => "Resolving via Hardcover API...".to_string(),
         },
-        AppStatus::LoadingStorygraph => "Loading Storygraph...",
-        AppStatus::ResolvingApi => "Resolving ISBNs via Hardcover API...",
-        AppStatus::Complete => "Complete",
-        AppStatus::Error(_) => "Error",
+        AppStatus::Complete => "Complete".to_string(),
+        AppStatus::Error(_) => "Error".to_string(),
     };
     
     let key_hints = match app.screen {
