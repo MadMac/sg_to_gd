@@ -91,6 +91,14 @@ impl HardcoverApi for FakeApi {
         }
     }
 
+    fn add_user_book(&self, book_id: i64, edition_id: i64, status_id: i64) -> Result<i64, ApiError> {
+        self.calls.borrow_mut().push(format!("add_user_book({}, {}, {})", book_id, edition_id, status_id));
+        match &self.fail_writes {
+            Some(e) => Err(ApiError::new(e.message.clone(), e.status)),
+            None => Ok(9000 + book_id),
+        }
+    }
+
     fn request_count(&self) -> u64 {
         self.calls.borrow().len() as u64
     }
@@ -509,14 +517,44 @@ fn test_shelf_hit_without_isbn_edition_keeps_current_edition() {
 }
 
 #[test]
-fn test_catalog_hit_has_no_plan() {
+fn test_catalog_hit_with_isbn_edition_plans_add() {
     let mut api = FakeApi::new();
     api.editions = vec![edition(100, 42, "9780306406157")];
     let hc = vec![hc_row("", "1111111111111")];
     let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
     let outcome = resolve(&api, &hc, &sg, &[]);
-    assert_eq!(outcome.resolutions[0].kind, ResolutionKind::CatalogHit);
-    assert!(outcome.resolutions[0].plan.is_empty());
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::CatalogHit);
+    assert_eq!(r.plan.len(), 1);
+    match &r.plan[0] {
+        PlanAction::Add { book_id, edition_id, label } => {
+            assert_eq!(*book_id, 42);
+            assert_eq!(*edition_id, 100, "adds the exact-ISBN edition");
+            assert!(label.contains("9780306406157"));
+        }
+        other => panic!("expected Add, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_catalog_hit_without_isbn_edition_has_no_add_plan() {
+    let mut api = FakeApi::new();
+    // resolved via search; no edition carries the ISBN
+    api.search = vec![("9780000000002".to_string(), vec![hit(42, "The Book", &["A. Author"], &["9780000000002"])])];
+    api.details = vec![BookDetails {
+        id: 42,
+        title: "The Book".to_string(),
+        slug: "the-book".to_string(),
+        author_names: vec!["A. Author".to_string()],
+        editions: vec![edition(100, 42, "9781111111111")],
+        default_edition_id: Some(100),
+    }];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780000000002", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::CatalogHit);
+    assert!(r.plan.is_empty(), "no exact-ISBN edition -> no add; row stays in the CSV: {:?}", r.plan);
 }
 
 // ============================================================================
@@ -542,6 +580,7 @@ fn outcome_with_plan() -> ResolveOutcome {
             plan: vec![
                 PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "The Book — ISBN-13 9780306406157 — Hardcover".to_string() },
                 PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
+                PlanAction::Add { book_id: 42, edition_id: 200, label: "The Book — ISBN-13 9780306406157 — Hardcover".to_string() },
             ],
         }],
         skip_sg_indices: vec![0],
@@ -553,31 +592,35 @@ fn outcome_with_plan() -> ResolveOutcome {
 #[test]
 fn test_collect_planned_actions_gating() {
     let outcome = outcome_with_plan();
-    assert!(collect_planned_actions(&outcome, false, true).is_empty(), "--no-write: nothing");
-    let no_del = collect_planned_actions(&outcome, true, false);
+    assert!(collect_planned_actions(&outcome, false, true, true).is_empty(), "--no-write: nothing");
+    let no_del = collect_planned_actions(&outcome, true, false, false);
     assert_eq!(no_del.len(), 1);
-    assert!(matches!(no_del[0].action, PlanAction::SwitchEdition { .. }), "deletes need --dedup");
-    let all = collect_planned_actions(&outcome, true, true);
-    assert_eq!(all.len(), 2);
+    assert!(matches!(no_del[0].action, PlanAction::SwitchEdition { .. }), "deletes need --dedup, adds need --add-via-api");
+    let no_add = collect_planned_actions(&outcome, true, true, false);
+    assert_eq!(no_add.len(), 2, "switch + delete, no add");
+    assert!(no_add.iter().all(|p| !p.action.is_add()));
+    let all = collect_planned_actions(&outcome, true, true, true);
+    assert_eq!(all.len(), 3);
 }
 
 #[test]
 fn test_apply_writes_success_is_sequential_and_audited() {
     let api = FakeApi::new();
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true);
+    let planned = collect_planned_actions(&outcome, true, true, true);
     let wo = apply_writes(&api, &planned);
-    assert_eq!(wo.attempted, 2);
-    assert_eq!(wo.applied, 2);
+    assert_eq!(wo.attempted, 3);
+    assert_eq!(wo.applied, 3);
     assert_eq!(wo.failed, 0);
     assert!(wo.warnings.is_empty());
     let calls = api.calls();
     let switch_pos = calls.iter().position(|c| c == "set_user_book_edition(7, 200)").unwrap();
     let delete_pos = calls.iter().position(|c| c == "delete_user_book(8)").unwrap();
-    assert!(switch_pos < delete_pos, "switch before delete: {:?}", calls);
+    let add_pos = calls.iter().position(|c| c == "add_user_book(42, 200, 1)").unwrap();
+    assert!(switch_pos < delete_pos && delete_pos < add_pos, "switch, delete, add in plan order: {:?}", calls);
 
     let rows = write_audit_rows(&wo);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].kind, "change_edition");
     assert_eq!(rows[0].user_book_id, "7");
     assert_eq!(rows[0].from_edition_id, "100");
@@ -587,6 +630,12 @@ fn test_apply_writes_success_is_sequential_and_audited() {
     assert_eq!(rows[1].kind, "delete_duplicate");
     assert_eq!(rows[1].user_book_id, "8");
     assert_eq!(rows[1].result, "applied");
+    assert_eq!(rows[2].kind, "add_user_book");
+    assert_eq!(rows[2].edition_id, "200");
+    assert_eq!(rows[2].link, "https://hardcover.app/id/book/42");
+    assert_eq!(rows[2].user_book_id, "9042", "audit records the new shelf entry id returned by the insert");
+    assert_eq!(rows[2].result, "applied");
+    assert!(rows[2].evidence.contains("Want to Read"), "audit evidence: {}", rows[2].evidence);
 }
 
 #[test]
@@ -594,15 +643,16 @@ fn test_apply_writes_scope_rejection_disables_rest_of_run() {
     let mut api = FakeApi::new();
     api.fail_writes = Some(ApiError::new("insufficient_scope (missing scope: write:library)", Some(403)));
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true);
+    let planned = collect_planned_actions(&outcome, true, true, true);
     let wo = apply_writes(&api, &planned);
     assert_eq!(wo.attempted, 1, "after a scope rejection no further writes are attempted");
     assert_eq!(wo.applied, 0);
     assert_eq!(wo.failed, 1);
-    assert_eq!(wo.skipped, 1, "the unattempted action counts as skipped, not failed");
+    assert_eq!(wo.skipped, 2, "the unattempted actions count as skipped, not failed");
     assert!(wo.scope_disabled);
-    assert_eq!(wo.results.len(), 2);
+    assert_eq!(wo.results.len(), 3);
     assert!(wo.results[1].error.as_deref().unwrap_or("").contains("disabled"), "second action skipped: {:?}", wo.results[1]);
+    assert!(wo.results[2].error.as_deref().unwrap_or("").contains("disabled"), "third action skipped: {:?}", wo.results[2]);
     assert!(wo.warnings.iter().any(|w| w.contains("write:library")), "warning names the missing scope: {:?}", wo.warnings);
     let rows = write_audit_rows(&wo);
     assert!(rows[0].result.starts_with("failed"), "audit records the failure: {}", rows[0].result);
@@ -615,11 +665,36 @@ fn test_apply_writes_other_failure_continues() {
     // emulate per-action failure by failing everything and checking the second is still attempted (only scope 403 disables)
     api.fail_writes = Some(ApiError::new("HTTP 500: boom", Some(500)));
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true);
+    let planned = collect_planned_actions(&outcome, true, true, true);
     let wo = apply_writes(&api, &planned);
-    assert_eq!(wo.attempted, 2, "non-scope failures do not disable the run");
-    assert_eq!(wo.failed, 2);
+    assert_eq!(wo.attempted, 3, "non-scope failures do not disable the run");
+    assert_eq!(wo.failed, 3);
     assert!(wo.warnings.iter().all(|w| !w.contains("disabled")));
+}
+
+#[test]
+fn test_apply_writes_add_dedups_by_book_and_failed_add_stays_exportable() {
+    let api = FakeApi::new();
+    // two Storygraph rows resolving to the same book both carry an Add plan
+    let planned = vec![
+        PlannedAction { sg_index: 0, title: "T".to_string(), isbn: "1".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
+        PlannedAction { sg_index: 1, title: "T".to_string(), isbn: "2".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
+    ];
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 1, "one insert per book per run");
+    assert_eq!(wo.applied, 1);
+    assert_eq!(wo.skipped, 1, "the duplicate add is skipped");
+    assert!(wo.results[1].ok, "the duplicate row is still handled (excluded from the CSV)");
+    assert_eq!(api.calls().iter().filter(|c| c.starts_with("add_user_book")).count(), 1);
+
+    // a failed add must NOT mark the book as added: a second row for the same
+    // book is then attempted (and may succeed), and neither row is excluded
+    let mut api = FakeApi::new();
+    api.fail_writes = Some(ApiError::new("HTTP 500: boom", Some(500)));
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 2, "failed add does not block the duplicate's attempt");
+    assert_eq!(wo.applied, 0);
+    assert!(wo.results.iter().all(|r| !r.ok), "failed adds stay in the CSV export");
 }
 
 #[test]

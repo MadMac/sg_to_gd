@@ -43,3 +43,7 @@ _Avoid_: shelf sync, library fetch
 **Edition switch**:
 Setting a Shelf entry's Edition to the catalog Edition carrying the Storygraph row's ISBN. Only possible via the API (`update_user_books_by_pk` with `_set: { edition_id }`, needs `write:library`) — never via CSV. Applied only after user confirmation.
 _Avoid_: edition change (ambiguous), CSV edition edit
+
+**API add**:
+Creating a new Shelf entry (Want to Read) via the API (`insert_user_books_one`, needs `write:library`) for a Book the catalog resolved but that is not on any shelf yet. Distinct from an edition switch, which modifies an existing entry.
+_Avoid_: import, CSV add, shelf insert

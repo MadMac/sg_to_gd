@@ -8,7 +8,7 @@ Simple script that reads CSVs from Goodreads and Storygraph and makes a CSV file
 sg_to_gd                                  # interactive TUI
 sg_to_gd <goodreads_file> <storygraph_file>                          # Goodreads mode (default)
 sg_to_gd goodreads <goodreads_file> <storygraph_file>
-sg_to_gd hardcover <hardcover_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--audit-log <path>]
+sg_to_gd hardcover <hardcover_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--add-via-api] [--audit-log <path>]
 ```
 
 Hardcover mode writes the export in full Storygraph format (`export_hardcover_<date>.csv`), ready to import into Hardcover.
@@ -56,12 +56,22 @@ https://hardcover.app/account/api/keys/new?scope=read:me+read:library+read:catal
 
 A read-only token still works: the fallback stays read-only and a warning names the
 missing `write:library` scope. In the TUI the planned writes appear on the review
-screen (edition switches pre-selected with `e`, destructive deletions opt-in with
-`d`; `w` toggles writes for the run) and are applied only after you continue. In the
-CLI edition switches are auto-applied; deletions require `--dedup`.
+screen (edition switches pre-selected with `e`, adds with `x`, destructive
+deletions opt-in with `d`) and are applied only after you continue. In the CLI
+edition switches are auto-applied; deletions require `--dedup`.
+
+### Adding new books via the API
+
+With `write:library`, `--add-via-api` adds Storygraph to-read books that are found in
+the Hardcover catalog (but not on your shelf) directly to your Want to Read shelf via
+`insert_user_books_one` — using the catalog edition carrying the Storygraph ISBN —
+instead of leaving them in the CSV export. Added rows are excluded from the CSV;
+rows the API can't resolve, and rows whose insert failed, stay in the CSV as the
+fallback. The same Book listed twice is inserted only once.
 
 Flags: `--no-api` forces pure CSV matching; `--no-write` disables all API writes;
-`--dedup` additionally applies duplicate-shelf-entry deletions; `--audit-log <path>`
+`--dedup` additionally applies duplicate-shelf-entry deletions; `--add-via-api`
+adds catalog-found books to Want to Read through the API; `--audit-log <path>`
 writes a CSV log of the API resolutions and applied writes (verdict, evidence,
 permanent `hardcover.app/id/...` links).
 

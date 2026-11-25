@@ -39,12 +39,17 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Char('e') => {
             if app.screen == Screen::DuplicateReview {
-                app.toggle_plan_actions(false); // edition switches
+                app.toggle_plan_actions(crate::resolve::PlanKind::Switch);
             }
         }
         KeyCode::Char('d') => {
             if app.screen == Screen::DuplicateReview {
-                app.toggle_plan_actions(true); // duplicate deletions (destructive)
+                app.toggle_plan_actions(crate::resolve::PlanKind::Delete);
+            }
+        }
+        KeyCode::Char('x') => {
+            if app.screen == Screen::DuplicateReview {
+                app.toggle_plan_actions(crate::resolve::PlanKind::Add);
             }
         }
         KeyCode::Char('?') => {

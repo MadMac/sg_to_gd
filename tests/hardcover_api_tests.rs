@@ -165,7 +165,7 @@ fn serve(listener: std::net::TcpListener, responses: Vec<(&'static str, &'static
             };
             let _ = common::read_request(&mut stream);
             let resp = format!(
-                "{}\r\ncontent-type: application/json\r\n{}content-length: {}\r\n\r\n{}",
+                "{}\r\ncontent-type: application/json\r\nconnection: close\r\n{}content-length: {}\r\n\r\n{}",
                 status_line,
                 extra,
                 body.len(),
@@ -356,7 +356,7 @@ fn serve_recording(
             let req = common::read_request(&mut stream);
             record.lock().unwrap().push(String::from_utf8_lossy(&req).to_string());
             let resp = format!(
-                "{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                "{}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
                 status_line,
                 body.len(),
                 body
@@ -443,5 +443,43 @@ fn test_mutation_empty_result_is_an_error() {
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
     let err = api.set_user_book_edition(7, 200).expect_err("null row must error");
     assert!(err.message.contains("7"), "error names the row: {}", err);
+    server.join().unwrap();
+}
+
+#[test]
+fn test_add_user_book_sends_insert_mutation_and_returns_id() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_books_one":{"id":9001}}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    let id = api.add_user_book(42, 200, STATUS_WANT_TO_READ).expect("insert ok");
+    assert_eq!(id, 9001);
+    server.join().unwrap();
+    let reqs = record.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("insert_user_books_one"), "insert mutation: {}", reqs[0]);
+    assert!(reqs[0].contains("42") && reqs[0].contains("200") && reqs[0].contains("1"), "book/edition/status variables: {}", reqs[0]);
+}
+
+#[test]
+fn test_add_user_book_null_result_is_an_error() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_books_one":null}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    let err = api.add_user_book(42, 200, STATUS_WANT_TO_READ).expect_err("null insert must error");
+    assert!(err.message.contains("42"), "error names the book: {}", err);
     server.join().unwrap();
 }

@@ -354,7 +354,7 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     let current_idx = app.current_match_index;
     let fuzzy_len = app.fuzzy_matches.len();
 
-    // API shelf-hit review items come after the fuzzy matches
+    // API review items (shelf hits, planned adds) come after the fuzzy matches
     if current_idx >= fuzzy_len {
         draw_api_review_item(f, app, area, current_idx, fuzzy_len, total_matches);
         return;
@@ -539,7 +539,7 @@ fn draw_api_review_item(
         ])
         .split(inner);
 
-    let item = &app.shelf_hit_items()[current_idx - fuzzy_len];
+    let item = &app.api_review_items()[current_idx - fuzzy_len];
     let sg_row = &app.storygraph_rows[item.sg_index];
     let verdict = app
         .api_verdicts
@@ -581,7 +581,8 @@ fn draw_api_review_item(
     f.render_widget(Paragraph::new(api_content).wrap(Wrap { trim: false }), api_inner);
 
     let header = Paragraph::new(format!(
-        "API shelf hit — suggest {} (pre-selected; y/n to override)",
+        "API resolution ({}) — suggest {} (pre-selected; y/n to override)",
+        item.kind.as_str(),
         if verdict == DuplicateResolution::SkipStorygraph { "Skip" } else { "Keep" }
     ))
     .style(Style::new().fg(Color::Green).bold())
@@ -694,7 +695,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
-        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | e: Switch edition | d: Dedup delete | t: API on/off | q: Quit".to_string(),
+        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | e: Switch edition | d: Dedup delete | x: Add via API | t: API on/off | q: Quit".to_string(),
         Screen::Error => "Press any key to continue".to_string(),
     };
     

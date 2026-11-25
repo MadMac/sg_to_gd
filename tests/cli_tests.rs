@@ -204,7 +204,7 @@ fn start_fake_hardcover<F: Fn(&str) -> String + Send + 'static>(responder: F) ->
         let req = String::from_utf8_lossy(&common::read_request(&mut stream)).to_string();
         let body = responder(&req);
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -349,7 +349,7 @@ fn start_fake_hardcover_status<F: Fn(&str) -> (u16, String) + Send + 'static>(re
             _ => "HTTP/1.1 500 Internal Server Error",
         };
         let resp = format!(
-            "{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            "{}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
             status_line,
             body.len(),
             body
@@ -365,14 +365,18 @@ const EDITIONS_SWITCH: &str = r#"{"data":{"editions":[{"id":200,"book_id":42,"ti
 const USER_BOOKS_ONE: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
 const USER_BOOKS_TWO: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}},{"id":8,"book_id":42,"edition_id":100,"status_id":1,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
 const BOOKS_DETAILS: &str = r#"{"data":{"books":[{"id":42,"title":"Book Two","slug":"book-two","cached_default_edition_id":200,"contributions":[],"editions":[{"id":200,"book_id":42,"title":"Book Two","isbn_10":"0987654321","isbn_13":"","edition_format":"Paperback","state":"linked"}]}]}}"#;
-const MUTATION_OK: &str = r#"{"data":{"update_user_books_by_pk":{"id":7},"delete_user_books_by_pk":{"id":8}}}"#;
+const MUTATION_OK: &str = r#"{"data":{"update_user_books_by_pk":{"id":7},"delete_user_books_by_pk":{"id":8},"insert_user_books_one":{"id":9001}}}"#;
+const USER_BOOKS_EMPTY: &str = r#"{"data":{"me":[{"user_books":[]}]}}"#;
 
 type Recorder = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// One router for all write tests: records mutations, serves the switch fixtures.
 fn make_write_router(record: Recorder, user_books: &'static str) -> impl Fn(&str) -> String + Send + 'static {
     move |req: &str| {
-        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+        if req.contains("update_user_books_by_pk")
+            || req.contains("delete_user_books_by_pk")
+            || req.contains("insert_user_books_one")
+        {
             record.lock().unwrap().push(req.to_string());
             return MUTATION_OK.to_string();
         }
@@ -424,7 +428,7 @@ fn test_cli_hardcover_edition_switch_applied_and_audited() {
     );
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("API writes: 1 applied, 0 failed"), "stdout: {}", stdout);
+    assert!(stdout.contains("API writes: 1 applied (0 added via API), 0 failed"), "stdout: {}", stdout);
 
     // the switch mutation was sent, targeting edition 200 (the Storygraph-ISBN edition)
     let reqs = record.lock().unwrap().clone();
@@ -470,7 +474,7 @@ fn test_cli_hardcover_dedup_requires_flag() {
     let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &[]);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("API writes: 1 applied, 0 failed, 1 not attempted (deletes require --dedup)"), "stdout: {}", stdout);
+    assert!(stdout.contains("API writes: 1 applied (0 added via API), 0 failed, 1 not attempted (deletes require --dedup, adds require --add-via-api)"), "stdout: {}", stdout);
     {
         let reqs = record.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1, "no delete without --dedup");
@@ -486,7 +490,7 @@ fn test_cli_hardcover_dedup_requires_flag() {
     let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &["--dedup"]);
     assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("API writes: 2 applied, 0 failed"), "stdout: {}", stdout);
+    assert!(stdout.contains("API writes: 2 applied (0 added via API), 0 failed"), "stdout: {}", stdout);
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2);
     assert!(reqs.iter().any(|r| r.contains("delete_user_books_by_pk")), "delete sent with --dedup");
@@ -535,4 +539,88 @@ fn test_cli_hardcover_all_writes_fail_exits_nonzero_but_exports() {
     let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written despite write failure");
     let contents = fs::read_to_string(export).unwrap();
     assert!(!contents.contains("Book Two"));
+}
+
+// ============================================================================
+// Add-via-API via CLI: catalog hits inserted with --add-via-api
+// ============================================================================
+
+#[test]
+fn test_cli_add_via_api_inserts_and_excludes_from_export() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    // empty shelf: Book Two resolves as a catalog hit with edition 200
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_EMPTY));
+    let audit = temp_dir.path().join("audit.csv");
+
+    let output = run_hardcover_with_router(
+        temp_dir.path(),
+        &hc_file,
+        &sg_file,
+        &endpoint,
+        &["--add-via-api", "--audit-log", audit.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("API writes: 1 applied (1 added via API), 0 failed"), "stdout: {}", stdout);
+
+    let reqs = record.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "one insert: {:?}", reqs.len());
+    assert!(reqs[0].contains("insert_user_books_one"));
+    assert!(reqs[0].contains("42") && reqs[0].contains("200"), "book 42, edition 200: {}", reqs[0]);
+
+    // added row excluded from the CSV export (only Book Three was in the CSV anyway)
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(!contents.contains("Book Two"), "added row excluded from export: {}", contents);
+
+    let audit_contents = fs::read_to_string(&audit).unwrap();
+    assert!(audit_contents.contains("add_user_book"), "audit: {}", audit_contents);
+    assert!(audit_contents.contains("hardcover.app/id/book/42"), "audit: {}", audit_contents);
+}
+
+#[test]
+fn test_cli_without_add_via_api_sends_no_insert_and_exports() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_EMPTY));
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &[]);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("API writes"), "stdout: {}", stdout);
+    assert!(record.lock().unwrap().is_empty(), "no mutations without --add-via-api");
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(contents.contains("Book Two"), "catalog hit stays in the CSV export by default: {}", contents);
+}
+
+#[test]
+fn test_cli_add_via_api_failed_insert_stays_in_export_and_exits_nonzero() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = make_write_router(record.clone(), USER_BOOKS_EMPTY);
+    let endpoint = start_fake_hardcover_status(move |req: &str| {
+        if req.contains("insert_user_books_one") {
+            return (500, r#"{"errors":[{"message":"boom"}]}"#.to_string());
+        }
+        (200, base(req))
+    });
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &["--add-via-api"]);
+    assert!(!output.status.success(), "the only requested write failed -> non-zero");
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export still written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(contents.contains("Book Two"), "failed add stays in the CSV export as fallback: {}", contents);
+}
+
+#[test]
+fn test_cli_no_write_overrides_add_via_api() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_EMPTY));
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &["--add-via-api", "--no-write"]);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(record.lock().unwrap().is_empty(), "--no-write beats --add-via-api");
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(contents.contains("Book Two"));
 }

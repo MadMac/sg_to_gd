@@ -499,3 +499,33 @@ fn test_handle_key_e_d_ignored_outside_review() {
     handle_key(&mut app, KeyCode::Char('d'));
     assert!(app.plan_verdicts.is_empty());
 }
+
+#[test]
+fn test_handle_key_x_toggles_add_action_on_review() {
+    use sg_to_gd::resolve::*;
+    let mut app = create_test_app();
+    app.target = Target::Hardcover;
+    app.screen = Screen::DuplicateReview;
+    app.api_resolutions = vec![ApiResolution {
+        sg_index: 0,
+        isbn: "2222222222".to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+        kind: ResolutionKind::CatalogHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::KeepBoth,
+        evidence: "catalog hit".to_string(),
+        book_id: Some(42),
+        book_slug: None,
+        edition_id: Some(200),
+        shelf_status_id: None,
+        link: None,
+        plan: vec![PlanAction::Add { book_id: 42, edition_id: 200, label: "t".to_string() }],
+    }];
+    app.current_match_index = 0;
+    // adds are pre-selected by default
+    let plan = app.api_resolutions[0].plan.clone();
+    assert!(app.plan_action_selected(0, 0, &plan[0]));
+    handle_key(&mut app, KeyCode::Char('x'));
+    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "x toggles the add off");
+}

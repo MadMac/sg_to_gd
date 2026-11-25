@@ -275,6 +275,9 @@ pub trait HardcoverApi {
     /// action the official clients send on "remove from library"; irreversible
     /// for the row). Needs `write:library`.
     fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError>;
+    /// Opt-in write: add a book to a shelf (`insert_user_books_one`); returns
+    /// the new shelf entry's id. Needs `write:library`.
+    fn add_user_book(&self, book_id: i64, edition_id: i64, status_id: i64) -> Result<i64, ApiError>;
     /// Number of API requests issued so far (for run summaries).
     fn request_count(&self) -> u64 {
         0
@@ -380,6 +383,14 @@ mutation UpdateUserBookEdition($id: Int!, $edition: Int!) {
 const M_DELETE_USER_BOOK: &str = r#"
 mutation DeleteUserBook($id: Int!) {
   delete_user_books_by_pk(pk_columns: { id: $id }) {
+    id
+  }
+}
+"#;
+
+const M_INSERT_USER_BOOK: &str = r#"
+mutation InsertUserBook($book: Int!, $edition: Int!, $status: Int!) {
+  insert_user_books_one(object: { book_id: $book, edition_id: $edition, status_id: $status }) {
     id
   }
 }
@@ -615,6 +626,20 @@ impl HardcoverApi for HttpHardcoverApi {
                 format!("delete_user_books_by_pk returned no row for id {}", user_book_id),
                 None,
             ))
+        }
+    }
+
+    fn add_user_book(&self, book_id: i64, edition_id: i64, status_id: i64) -> Result<i64, ApiError> {
+        let data = self.graphql(
+            M_INSERT_USER_BOOK,
+            json!({ "book": book_id, "edition": edition_id, "status": status_id }),
+        )?;
+        match data.pointer("/insert_user_books_one/id").and_then(|v| v.as_i64()) {
+            Some(id) => Ok(id),
+            None => Err(ApiError::new(
+                format!("insert_user_books_one returned no id for book {}", book_id),
+                None,
+            )),
         }
     }
 

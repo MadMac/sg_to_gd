@@ -723,7 +723,7 @@ fn start_slow_fake_hardcover() -> String {
             r#"{"data":{"books":[]}}"#
         };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -837,11 +837,14 @@ fn start_write_fake_hardcover(record: std::sync::Arc<std::sync::Mutex<Vec<String
         } else if req.contains("delete_user_books_by_pk") {
             record.lock().unwrap().push(req.clone());
             r#"{"data":{"delete_user_books_by_pk":{"id":8}}}"#.to_string()
+        } else if req.contains("insert_user_books_one") {
+            record.lock().unwrap().push(req.clone());
+            r#"{"data":{"insert_user_books_one":{"id":9001}}}"#.to_string()
         } else {
             r#"{"data":{}}"#.to_string()
         };
         let resp = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -875,11 +878,11 @@ fn test_toggle_plan_actions_by_kind() {
     let (mut app, _rec) = app_with_plan();
     app.screen = Screen::DuplicateReview;
     app.current_match_index = 0; // the shelf-hit item (no fuzzy matches)
-    app.toggle_plan_actions(true);
+    app.toggle_plan_actions(PlanKind::Delete);
     let plan = app.api_resolutions[0].plan.clone();
     assert!(app.plan_action_selected(1, 1, &plan[1]), "delete toggled on");
     assert!(app.plan_action_selected(1, 0, &plan[0]), "switch untouched");
-    app.toggle_plan_actions(false);
+    app.toggle_plan_actions(PlanKind::Switch);
     assert!(!app.plan_action_selected(1, 0, &plan[0]), "switch toggled off");
 }
 
@@ -929,4 +932,71 @@ fn test_apply_resolutions_no_writes_without_api_ran() {
     app.apply_resolutions_and_continue();
     assert!(rec.lock().unwrap().is_empty());
     assert!(app.write_summary.is_none());
+}
+
+// ============================================================================
+// Add-via-API plan: review defaults, apply on continue, export exclusion
+// ============================================================================
+
+fn catalog_hit_resolution_with_add(sg_index: usize, isbn: &str) -> ApiResolution {
+    ApiResolution {
+        sg_index,
+        isbn: isbn.to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+        kind: ResolutionKind::CatalogHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::KeepBoth,
+        evidence: "found in Hardcover catalog as book 42".to_string(),
+        book_id: Some(42),
+        book_slug: Some("book-two".to_string()),
+        edition_id: Some(200),
+        shelf_status_id: None,
+        link: Some("https://hardcover.app/id/book/42".to_string()),
+        plan: vec![PlanAction::Add { book_id: 42, edition_id: 200, label: "Book Two — ISBN-10 2222222222 — Paperback".to_string() }],
+    }
+}
+
+fn app_with_add_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.api_resolutions = vec![catalog_hit_resolution_with_add(1, "2222222222")];
+    app.api_ran = true;
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_write_fake_hardcover(record.clone());
+    app.api_override = Some(("test-token".to_string(), endpoint));
+    (app, record)
+}
+
+#[test]
+fn test_add_plan_is_a_review_item_and_default_selected() {
+    let (app, _rec) = app_with_add_plan();
+    assert_eq!(app.review_total(), 1, "catalog hit with a plan gets a review row");
+    let r = &app.api_resolutions[0];
+    assert!(app.plan_action_selected(1, 0, &r.plan[0]), "adds pre-selected (non-destructive)");
+}
+
+#[test]
+fn test_apply_resolutions_adds_via_api_and_excludes_from_export() {
+    let (mut app, rec) = app_with_add_plan();
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::Results);
+    let summary = app.write_summary.as_deref().unwrap_or("");
+    assert!(summary.contains("1 applied"), "summary: {}", summary);
+    let reqs = rec.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("insert_user_books_one"), "insert sent: {}", reqs[0]);
+    assert!(!reqs[0].contains("9001"), "request, not response");
+    // Book Two was added via API -> excluded from the CSV export (Book One is in the CSV)
+    assert!(app.export_rows.is_empty(), "added row excluded from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_apply_resolutions_add_toggled_off_keeps_row_in_export() {
+    let (mut app, rec) = app_with_add_plan();
+    app.plan_verdicts.insert(PlanKey { sg_index: 1, action_idx: 0 }, false); // user opts out
+    app.apply_resolutions_and_continue();
+    assert!(rec.lock().unwrap().is_empty(), "no insert when the add is deselected");
+    assert!(app.write_summary.is_none());
+    assert_eq!(app.export_rows.len(), 1, "row stays in the CSV export");
+    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
 }

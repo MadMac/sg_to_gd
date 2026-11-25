@@ -6,13 +6,13 @@
 //! (TUI) or directly (CLI).
 
 use crate::hardcover_api::{
-    BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, WRITE_SCOPE, book_link,
+    ApiError, BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, WRITE_SCOPE, book_link,
     edition_link, is_missing_scope, status_name,
 };
 use crate::utils::{DuplicateResolution, FuzzyMatch, StorygraphRow, TargetBook, check_if_exists_already, isbn_variants};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionKind {
@@ -56,21 +56,50 @@ pub enum PlanAction {
         user_book_id: i64,
         edition_id: i64,
     },
+    /// Add the Book to the Want to Read shelf with the edition carrying the
+    /// Storygraph ISBN (a catalog hit not yet on any shelf).
+    Add {
+        book_id: i64,
+        edition_id: i64,
+        label: String,
+    },
+}
+
+/// Which kind of write a PlanAction is (for review-screen toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanKind {
+    Switch,
+    Delete,
+    Add,
 }
 
 impl PlanAction {
+    pub fn kind(&self) -> PlanKind {
+        match self {
+            PlanAction::SwitchEdition { .. } => PlanKind::Switch,
+            PlanAction::DeleteDuplicate { .. } => PlanKind::Delete,
+            PlanAction::Add { .. } => PlanKind::Add,
+        }
+    }
+
     pub fn kind_str(&self) -> &'static str {
         match self {
             PlanAction::SwitchEdition { .. } => "change_edition",
             PlanAction::DeleteDuplicate { .. } => "delete_duplicate",
+            PlanAction::Add { .. } => "add_user_book",
         }
     }
 
     pub fn is_delete(&self) -> bool {
-        matches!(self, PlanAction::DeleteDuplicate { .. })
+        self.kind() == PlanKind::Delete
     }
 
-    /// Review-screen default: switches pre-selected, deletes opt-in (destructive).
+    pub fn is_add(&self) -> bool {
+        self.kind() == PlanKind::Add
+    }
+
+    /// Review-screen default: switches and adds pre-selected, deletes opt-in
+    /// (destructive).
     pub fn default_selected(&self) -> bool {
         !self.is_delete()
     }
@@ -98,6 +127,18 @@ impl PlanAction {
                 "delete duplicate shelf entry {} (edition {}, {}) — irreversible: this row's rating/review/progress are lost (the reading journal survives)",
                 user_book_id,
                 edition_id,
+                edition_link(*edition_id)
+            ),
+            PlanAction::Add {
+                book_id,
+                edition_id,
+                label,
+            } => format!(
+                "add to Want to Read: book {} ({}) with edition {} — {} ({})",
+                book_id,
+                book_link(*book_id),
+                edition_id,
+                label,
                 edition_link(*edition_id)
             ),
         }
@@ -218,6 +259,20 @@ pub fn write_audit_rows(outcome: &WriteOutcome) -> Vec<AuditRow> {
                     String::new(),
                     edition_id.to_string(),
                     edition_link(*edition_id),
+                ),
+                PlanAction::Add {
+                    book_id,
+                    edition_id,
+                    ..
+                } => (
+                    // the new shelf entry's id returned by the insert mutation
+                    r.new_user_book_id
+                        .map(|i| i.to_string())
+                        .unwrap_or_default(),
+                    String::new(),
+                    edition_id.to_string(),
+                    edition_id.to_string(),
+                    book_link(*book_id),
                 ),
             };
             AuditRow {
@@ -494,24 +549,37 @@ pub fn resolve_with_progress<T: TargetBook>(
                             plan,
                         }
                     }
-                    _ => RowResolution {
-                        kind: ResolutionKind::CatalogHit,
-                        suggestion: DuplicateResolution::KeepBoth,
-                        evidence: format!(
-                            "found in Hardcover catalog as book {} — {}",
-                            book_id,
-                            match (&ann_id, &ann_label) {
-                                (Some(eid), Some(label)) => format!("{} ({})", label, edition_link(*eid)),
-                                (Some(eid), None) => format!("edition {} ({})", eid, edition_link(*eid)),
-                                _ => "edition unknown".to_string(),
-                            }
-                        ),
-                        book_id: Some(book_id),
-                        book_slug: Some(slug.clone()),
-                        edition_id: ann_id,
-                        shelf_status_id: None,
-                        plan: Vec::new(),
-                    },
+                    _ => {
+                        // Catalog hit (not on any shelf): plan an API add when an
+                        // exact-ISBN usable edition exists; otherwise the row
+                        // stays in the CSV export (no default-edition guess).
+                        let plan = match &target_edition {
+                            Some(t) => vec![PlanAction::Add {
+                                book_id,
+                                edition_id: t.id,
+                                label: t.label(),
+                            }],
+                            None => Vec::new(),
+                        };
+                        RowResolution {
+                            kind: ResolutionKind::CatalogHit,
+                            suggestion: DuplicateResolution::KeepBoth,
+                            evidence: format!(
+                                "found in Hardcover catalog as book {} — {}",
+                                book_id,
+                                match (&ann_id, &ann_label) {
+                                    (Some(eid), Some(label)) => format!("{} ({})", label, edition_link(*eid)),
+                                    (Some(eid), None) => format!("edition {} ({})", eid, edition_link(*eid)),
+                                    _ => "edition unknown".to_string(),
+                                }
+                            ),
+                            book_id: Some(book_id),
+                            book_slug: Some(slug.clone()),
+                            edition_id: ann_id,
+                            shelf_status_id: None,
+                            plan,
+                        }
+                    }
                 }
             }
             None => {
@@ -632,6 +700,8 @@ pub struct WriteResult {
     pub action: PlanAction,
     pub ok: bool,
     pub error: Option<String>,
+    /// For successful adds: the new shelf entry's id returned by the API.
+    pub new_user_book_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -648,13 +718,27 @@ pub struct WriteOutcome {
     pub scope_disabled: bool,
 }
 
+impl WriteOutcome {
+    /// sg indices of rows successfully added via the API — these must be
+    /// excluded from the CSV export (failed adds stay in it as fallback).
+    pub fn added_sg_indices(&self) -> Vec<usize> {
+        self.results
+            .iter()
+            .filter(|r| r.ok && r.action.is_add())
+            .map(|r| r.sg_index)
+            .collect()
+    }
+}
+
 /// Build the planned actions for an outcome. `allow_deletes` gates the
-/// destructive DeleteDuplicate actions (CLI `--dedup`); switches are included
-/// whenever `writes_enabled`.
+/// destructive DeleteDuplicate actions (CLI `--dedup`); `allow_adds` gates the
+/// Add actions (CLI `--add-via-api`); switches are included whenever
+/// `writes_enabled`.
 pub fn collect_planned_actions(
     outcome: &ResolveOutcome,
     writes_enabled: bool,
     allow_deletes: bool,
+    allow_adds: bool,
 ) -> Vec<PlannedAction> {
     if !writes_enabled {
         return Vec::new();
@@ -663,6 +747,9 @@ pub fn collect_planned_actions(
     for r in &outcome.resolutions {
         for a in &r.plan {
             if a.is_delete() && !allow_deletes {
+                continue;
+            }
+            if a.is_add() && !allow_adds {
                 continue;
             }
             out.push(PlannedAction {
@@ -682,38 +769,65 @@ pub fn collect_planned_actions(
 pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteOutcome {
     let mut out = WriteOutcome::default();
     let mut writes_disabled = false;
+    // One insert per Book per run: a Storygraph list naming the same Book twice
+    // must not create duplicate shelf entries.
+    let mut added_books: HashSet<i64> = HashSet::new();
     for pa in actions {
-        let result_for = |ok: bool, error: Option<String>| WriteResult {
+        let result_for = |ok: bool, error: Option<String>, new_id: Option<i64>| WriteResult {
             sg_index: pa.sg_index,
             title: pa.title.clone(),
             isbn: pa.isbn.clone(),
             action: pa.action.clone(),
             ok,
             error,
+            new_user_book_id: new_id,
         };
         if writes_disabled {
             out.skipped += 1;
             out.results.push(result_for(
                 false,
                 Some("skipped: writes disabled after the API rejected the write scope".to_string()),
+                None,
             ));
             continue;
         }
-        let res = match &pa.action {
+        if let PlanAction::Add { book_id, .. } = &pa.action
+            && added_books.contains(book_id)
+        {
+            // Already added earlier in this run: no second insert, but the
+            // row is still handled (excluded from the CSV export).
+            out.skipped += 1;
+            out.results.push(result_for(true, None, None));
+            continue;
+        }
+        // One match on the action kind; adds also yield the new shelf entry id.
+        let res: Result<Option<i64>, ApiError> = match &pa.action {
             PlanAction::SwitchEdition {
                 user_book_id,
                 to_edition_id,
                 ..
-            } => api.set_user_book_edition(*user_book_id, *to_edition_id),
+            } => api
+                .set_user_book_edition(*user_book_id, *to_edition_id)
+                .map(|_| None),
             PlanAction::DeleteDuplicate {
                 user_book_id, ..
-            } => api.delete_user_book(*user_book_id),
+            } => api.delete_user_book(*user_book_id).map(|_| None),
+            PlanAction::Add {
+                book_id,
+                edition_id,
+                ..
+            } => api
+                .add_user_book(*book_id, *edition_id, crate::hardcover_api::STATUS_WANT_TO_READ)
+                .map(Some),
         };
         out.attempted += 1;
         match res {
-            Ok(()) => {
+            Ok(new_id) => {
+                if let PlanAction::Add { book_id, .. } = &pa.action {
+                    added_books.insert(*book_id);
+                }
                 out.applied += 1;
-                out.results.push(result_for(true, None));
+                out.results.push(result_for(true, None, new_id));
             }
             Err(e) => {
                 out.failed += 1;
@@ -725,13 +839,9 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
                         WRITE_SCOPE, e
                     ));
                 } else {
-                    out.warnings.push(format!(
-                        "write failed ({}): {}",
-                        pa.action.kind_str(),
-                        e
-                    ));
+                    out.warnings.push(format!("write failed ({}): {}", pa.action.kind_str(), e));
                 }
-                out.results.push(result_for(false, Some(e.to_string())));
+                out.results.push(result_for(false, Some(e.to_string()), None));
             }
         }
     }

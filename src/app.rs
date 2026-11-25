@@ -1,4 +1,4 @@
-use crate::resolve::{ApiResolution, PlanAction, ResolutionKind};
+use crate::resolve::{ApiResolution, PlanAction, PlanKind, ResolutionKind};
 
 /// Key into `App::plan_verdicts`: which Storygraph row and which of its planned
 /// write actions the verdict applies to.
@@ -8,7 +8,7 @@ pub struct PlanKey {
     pub action_idx: usize,
 }
 use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows_with_indices, save_export, save_hardcover_export, selected_source_indices, validate_file};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use ratatui::widgets::ListState;
 use std::fs;
 use std::sync::Arc;
@@ -350,7 +350,7 @@ impl App {
     /// Decide the next screen once CSV matching (and any API fallback) is done.
     fn finish_processing(&mut self) {
         self.progress = 100;
-        if !self.fuzzy_matches.is_empty() || !self.shelf_hit_items().is_empty() {
+        if !self.fuzzy_matches.is_empty() || !self.api_review_items().is_empty() {
             self.current_match_index = 0;
             self.status = AppStatus::Complete;
             self.screen = Screen::DuplicateReview;
@@ -465,9 +465,9 @@ impl App {
                 self.resolutions.insert(mi, r.suggestion);
             }
         }
-        // Pre-seed shelf-hit review items with their suggestion
+        // Pre-seed API review items with their suggestion
         let suggestions: Vec<DuplicateResolution> =
-            self.shelf_hit_items().into_iter().map(|r| r.suggestion).collect();
+            self.api_review_items().into_iter().map(|r| r.suggestion).collect();
         for (i, s) in suggestions.into_iter().enumerate() {
             self.api_verdicts.insert(i, s);
         }
@@ -494,11 +494,26 @@ impl App {
     /// Rows that already have fuzzy matches are excluded here — they appear as
     /// fuzzy review items with the API suggestion pre-set and evidence shown.
     pub fn shelf_hit_items(&self) -> Vec<&ApiResolution> {
-        let fuzzy_sgs: std::collections::HashSet<usize> =
+        let fuzzy_sgs: HashSet<usize> =
             self.fuzzy_matches.iter().map(|m| m.storygraph_index).collect();
         self.api_resolutions
             .iter()
             .filter(|r| r.kind == ResolutionKind::ShelfHit && !fuzzy_sgs.contains(&r.sg_index))
+            .collect()
+    }
+
+    /// API resolutions that need a review row: shelf hits, plus any resolution
+    /// with a planned write action (e.g. an add on a catalog hit). Rows with
+    /// fuzzy matches are excluded (they appear as fuzzy review items).
+    pub fn api_review_items(&self) -> Vec<&ApiResolution> {
+        let fuzzy_sgs: HashSet<usize> =
+            self.fuzzy_matches.iter().map(|m| m.storygraph_index).collect();
+        self.api_resolutions
+            .iter()
+            .filter(|r| {
+                !fuzzy_sgs.contains(&r.sg_index)
+                    && (r.kind == ResolutionKind::ShelfHit || !r.plan.is_empty())
+            })
             .collect()
     }
 
@@ -514,7 +529,7 @@ impl App {
             let sg = self.fuzzy_matches[self.current_match_index].storygraph_index;
             self.api_resolution_for_sg(sg)
         } else {
-            self.shelf_hit_items()
+            self.api_review_items()
                 .get(self.current_match_index - self.fuzzy_matches.len())
                 .copied()
         }
@@ -528,18 +543,18 @@ impl App {
             .unwrap_or_else(|| action.default_selected())
     }
 
-    /// Toggle all plan actions of the current review item of the given kind:
-    /// `want_delete == false` toggles edition switches, `true` toggles dedup deletes.
-    pub fn toggle_plan_actions(&mut self, want_delete: bool) {
+    /// Toggle all plan actions of the current review item of the given kind
+    /// (switch / delete / add).
+    pub fn toggle_plan_actions(&mut self, kind: PlanKind) {
         let Some(r) = self.current_item_resolution() else { return };
         let sg_index = r.sg_index;
-        let plan: Vec<(bool, bool)> = r
+        let plan: Vec<(PlanKind, bool)> = r
             .plan
             .iter()
-            .map(|a| (a.is_delete(), a.default_selected()))
+            .map(|a| (a.kind(), a.default_selected()))
             .collect();
-        for (j, (is_del, def)) in plan.into_iter().enumerate() {
-            if is_del == want_delete {
+        for (j, (k, def)) in plan.into_iter().enumerate() {
+            if k == kind {
                 let key = PlanKey { sg_index, action_idx: j };
                 let cur = self.plan_verdicts.get(&key).copied().unwrap_or(def);
                 self.plan_verdicts.insert(key, !cur);
@@ -559,12 +574,15 @@ impl App {
         })
     }
 
-    /// Apply the confirmed write plans (edition switches / dedup deletes) for
-    /// rows whose review verdict is Skip (the default for shelf hits). Called
-    /// from apply_resolutions_and_continue, after the review, before the export.
-    fn apply_confirmed_writes(&mut self) {
+    /// Apply the confirmed write plans (edition switches / dedup deletes /
+    /// adds) for rows whose review verdict is Skip (the default for shelf
+    /// hits; catalog hits default to Keep but their add plan is still offered).
+    /// Called from apply_resolutions_and_continue, after the review, before the
+    /// export. Returns the sg indices of rows successfully added via the API
+    /// (they must be excluded from the CSV export).
+    fn apply_confirmed_writes(&mut self) -> Vec<usize> {
         if self.target != Target::Hardcover || !self.api_ran {
-            return;
+            return Vec::new();
         }
         let fuzzy_idx: HashMap<usize, usize> = self
             .fuzzy_matches
@@ -572,58 +590,71 @@ impl App {
             .enumerate()
             .map(|(mi, m)| (m.storygraph_index, mi))
             .collect();
-        let shelf_items = self.shelf_hit_items();
+        let review_items = self.api_review_items();
         let mut actions: Vec<crate::resolve::PlannedAction> = Vec::new();
         let mut deselected = 0usize;
         for r in &self.api_resolutions {
             if r.plan.is_empty() {
                 continue;
             }
-            // A row kept in the export (verdict Keep) gets no shelf writes —
-            // switching its edition while re-importing would duplicate it.
+            // Verdict of this row in the review (fuzzy items use resolutions,
+            // shelf-hit items api_verdicts).
             let verdict = if let Some(mi) = fuzzy_idx.get(&r.sg_index) {
                 self.resolutions.get(mi).copied()
             } else {
-                shelf_items
+                review_items
                     .iter()
                     .position(|s| s.sg_index == r.sg_index)
                     .and_then(|i| self.api_verdicts.get(&i).copied())
             };
-            if verdict == Some(DuplicateResolution::KeepBoth) {
-                continue;
-            }
             for (j, a) in r.plan.iter().enumerate() {
-                if self.plan_action_selected(r.sg_index, j, a) {
+                // Adds are gated by their own toggle only (a catalog hit defaults
+                // to Keep for the export verdict); switch/delete apply only when
+                // the row is skipped from the export — switching the edition of a
+                // row that is also re-imported would duplicate it.
+                let verdict_gate = if a.is_add() {
+                    true
+                } else {
+                    verdict != Some(DuplicateResolution::KeepBoth)
+                };
+                if verdict_gate && self.plan_action_selected(r.sg_index, j, a) {
                     actions.push(crate::resolve::PlannedAction {
                         sg_index: r.sg_index,
                         title: r.title.clone().unwrap_or_default(),
                         isbn: r.isbn.clone(),
                         action: a.clone(),
                     });
-                } else {
+                } else if verdict_gate {
+                    // user actively deselected an applicable action
                     deselected += 1;
                 }
+                // verdict-gated actions (switch/delete on a kept row) are simply
+                // not planned and don't count as "skipped"
             }
         }
         if actions.is_empty() {
-            return;
+            return Vec::new();
         }
-        let Some(api) = self.make_api_client() else { return };
+        let Some(api) = self.make_api_client() else { return Vec::new() };
         let wo = crate::resolve::apply_writes(&api, &actions);
+        let adds = wo.results.iter().filter(|r| r.ok && r.action.is_add()).count();
         self.write_summary = Some(format!(
-            "Writes: {} applied, {} failed, {} skipped",
+            "Writes: {} applied ({} added via API), {} failed, {} skipped",
             wo.applied,
+            adds,
             wo.failed,
-            deselected + actions.len().saturating_sub(wo.attempted)
+            deselected + wo.skipped
         ));
-        for w in wo.warnings {
-            self.api_warnings.push(w);
-        }
+        // Rows successfully added via the API are excluded from the CSV export;
+        // failed adds stay in it as the CSV fallback.
+        let added = wo.added_sg_indices();
+        self.api_warnings.extend(wo.warnings);
+        added
     }
 
-    /// Total review items: fuzzy matches followed by API shelf-hit items.
+    /// Total review items: fuzzy matches followed by API review items.
     pub fn review_total(&self) -> usize {
-        self.fuzzy_matches.len() + self.shelf_hit_items().len()
+        self.fuzzy_matches.len() + self.api_review_items().len()
     }
     
     /// Build export rows from storygraph_rows, skipping the given cleaned-list
@@ -807,9 +838,11 @@ impl App {
             }
         }
 
-        // Apply confirmed writes (edition switch / dedup) before the export is
-        // built — needs fuzzy_matches/api_verdicts, so it runs before the clears.
-        self.apply_confirmed_writes();
+        // Apply confirmed writes (edition switch / dedup / adds) before the
+        // export is built — needs fuzzy_matches/api_verdicts, so it runs before
+        // the clears. Successfully added rows join the export skip list.
+        let added_sg_indices = self.apply_confirmed_writes();
+        sg_indices_to_skip.extend(added_sg_indices);
 
         self.export_rows = self.find_missing_rows_filtered(|idx| !sg_indices_to_skip.contains(&idx));
         self.output_file = Some(generate_output_filename_with_mode(self.target));

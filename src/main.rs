@@ -24,10 +24,13 @@ struct CliOptions {
     no_api: bool,
     /// --audit-log <path>: write API resolution log
     audit_log: Option<String>,
-    /// --no-write: never issue API mutations (edition switch / dedup)
+    /// --no-write: never issue API mutations (edition switch / dedup / add)
     no_write: bool,
     /// --dedup: also apply the destructive duplicate-shelf-entry deletions
     dedup: bool,
+    /// --add-via-api: also add catalog-hit books to Want to Read via the API
+    /// instead of leaving them in the CSV export
+    add_via_api: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
@@ -36,6 +39,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut audit_log: Option<String> = None;
     let mut no_write = false;
     let mut dedup = false;
+    let mut add_via_api = false;
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -43,6 +47,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--no-api" => no_api = true,
             "--no-write" => no_write = true,
             "--dedup" => dedup = true,
+            "--add-via-api" => add_via_api = true,
             "--audit-log" => {
                 i += 1;
                 audit_log = Some(
@@ -77,7 +82,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             (t, &positional[1..])
         }
         _ => {
-            return Err("usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--audit-log <path>]".to_string());
+            return Err("usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--add-via-api] [--audit-log <path>]".to_string());
         }
     };
 
@@ -89,6 +94,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         audit_log,
         no_write,
         dedup,
+        add_via_api,
     })
 }
 
@@ -153,10 +159,10 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             // Opt-in writes: edition switches are auto-applied; the
-                            // destructive duplicate deletions need --dedup; --no-write
-                            // disables all mutations for the run.
+                            // destructive duplicate deletions need --dedup; adds need
+                            // --add-via-api; --no-write disables all mutations.
                             let total_actions: usize = outcome.resolutions.iter().map(|r| r.plan.len()).sum();
-                            let planned = resolve::collect_planned_actions(&outcome, !opts.no_write, opts.dedup);
+                            let planned = resolve::collect_planned_actions(&outcome, !opts.no_write, opts.dedup, opts.add_via_api);
                             let mut write_outcome: Option<resolve::WriteOutcome> = None;
                             if !planned.is_empty() {
                                 let wo = resolve::apply_writes(&api, &planned);
@@ -164,12 +170,14 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                                     eprintln!("Warning: {}", w);
                                 }
                                 let skipped = total_actions.saturating_sub(wo.attempted);
+                                let adds = wo.added_sg_indices().len();
                                 println!(
-                                    "API writes: {} applied, {} failed, {} not attempted{}",
+                                    "API writes: {} applied ({} added via API), {} failed, {} not attempted{}",
                                     wo.applied,
+                                    adds,
                                     wo.failed,
                                     skipped,
-                                    if opts.dedup { "" } else { " (deletes require --dedup)" }
+                                    if opts.dedup && opts.add_via_api { "" } else { " (deletes require --dedup, adds require --add-via-api)" }
                                 );
                                 // Exit non-zero only when writes were requested and
                                 // every single one failed for real (a read-only token
@@ -192,6 +200,11 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             skip_cleaned_indices = outcome.skip_sg_indices;
+                            // Rows successfully added via the API stay out of the
+                            // CSV export; failed adds remain in it as fallback.
+                            if let Some(wo) = &write_outcome {
+                                skip_cleaned_indices.extend(wo.added_sg_indices());
+                            }
                         }
                     }
                     Err(e) => {
@@ -252,16 +265,18 @@ fn tui_mode() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_usage() -> ! {
-    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--audit-log <path>]");
+    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--add-via-api] [--audit-log <path>]");
     eprintln!("       sg_to_gd <target_file> <storygraph_file> (defaults to Goodreads mode)");
     eprintln!("       sg_to_gd            (interactive TUI mode)");
     eprintln!();
     eprintln!("Hardcover mode: when HARDCOVER_API_TOKEN is set (env or .env), ISBNs not found in the");
     eprintln!("Hardcover CSV are resolved against the Hardcover API (scopes: read:me, read:library,");
     eprintln!("read:catalog). With the additional write:library scope, shelf entries found under a");
-    eprintln!("different edition are switched to the Storygraph edition, and --dedup also removes");
-    eprintln!("duplicate shelf entries. --no-api forces CSV-only; --no-write disables all writes;");
-    eprintln!("--audit-log writes the API resolutions and applied writes to a CSV.");
+    eprintln!("different edition are switched to the Storygraph edition, --dedup also removes");
+    eprintln!("duplicate shelf entries, and --add-via-api adds catalog-found books to Want to Read");
+    eprintln!("directly (they are then excluded from the CSV export). --no-api forces CSV-only;");
+    eprintln!("--no-write disables all writes; --audit-log writes the API resolutions and applied");
+    eprintln!("writes to a CSV.");
     std::process::exit(1);
 }
 
