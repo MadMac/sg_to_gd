@@ -24,8 +24,9 @@ live shelves — read-only, no changes are written to your Hardcover account:
 - catalog-only hits stay in the export annotated with the resolved book/edition,
 - anything the API cannot find keeps the CSV verdict.
 
-In the TUI the suggestions appear pre-selected in the duplicate-review screen (press
-`t` on the file-selection screen to toggle the fallback off for the run). In the CLI
+In the TUI the API check runs in the background while the UI stays responsive, and the
+suggestions appear pre-selected in the duplicate-review screen (press `t` on the
+file-selection or review screen to toggle the fallback for the run). In the CLI
 the suggestions are applied automatically and a summary line is printed.
 
 Setup: put your token in `.env` or set `HARDCOVER_API_TOKEN`. The token only needs

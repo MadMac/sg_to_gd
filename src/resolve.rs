@@ -195,13 +195,17 @@ pub fn resolve<T: TargetBook>(
     }
 
     // Steps 2-3: per leftover miss, exact ISBN search, then verified
-    // title+author search. Each hit still needs the book's details for an
-    // edition to annotate.
-    let mut resolved_book: HashMap<usize, (i64, String)> = HashMap::new(); // sg_index -> (book_id, slug)
+    // title+author search. Batch hits already know their edition; search hits
+    // may need a book_details call for the edition to annotate.
+    // sg_index -> (book_id, slug, edition if already known)
+    let mut resolved_book: HashMap<usize, (i64, String, Option<Edition>)> = HashMap::new();
     for &i in &misses {
         let isbn = &sg_rows[i].isbn;
         if let Some(ed) = isbn_variants(isbn).iter().find_map(|v| edition_by_isbn.get(v)) {
-            resolved_book.insert(i, (ed.book_id, ed.book_slug.clone().unwrap_or_default()));
+            resolved_book.insert(
+                i,
+                (ed.book_id, ed.book_slug.clone().unwrap_or_default(), Some(ed.clone())),
+            );
         }
     }
     for &i in &misses {
@@ -215,12 +219,12 @@ pub fn resolve<T: TargetBook>(
         let hits = match api.search_books(&isbn, &SearchOptions::exact_isbn()) {
             Ok(h) => h,
             Err(e) => {
-                outcome.warnings.push(format!("Hardcover API unavailable ({}); using CSV-only results", e));
+                warn_csv_only(&mut outcome, &e);
                 return outcome;
             }
         };
         if let Some(hit) = hits.iter().find(|h| h.carries_isbn(&isbn)) {
-            resolved_book.insert(i, (hit.book_id, hit.slug.clone()));
+            resolved_book.insert(i, (hit.book_id, hit.slug.clone(), None));
             continue;
         }
 
@@ -229,12 +233,12 @@ pub fn resolve<T: TargetBook>(
         let hits = match api.search_books(&query, &SearchOptions::title_author()) {
             Ok(h) => h,
             Err(e) => {
-                outcome.warnings.push(format!("Hardcover API unavailable ({}); using CSV-only results", e));
+                warn_csv_only(&mut outcome, &e);
                 return outcome;
             }
         };
         if let Some(hit) = hits.iter().find(|h| verifies(&isbn, title.as_str(), author.as_str(), h)) {
-            resolved_book.insert(i, (hit.book_id, hit.slug.clone()));
+            resolved_book.insert(i, (hit.book_id, hit.slug.clone(), None));
         }
     }
 
@@ -255,15 +259,19 @@ pub fn resolve<T: TargetBook>(
         let ambiguous_here = ambiguous.get(&i).copied().unwrap_or(0) >= 2;
         let (kind, suggestion, mut evidence, book_id, book_slug, edition_id, shelf_status_id) =
             match resolved_book.get(&i) {
-                Some((book_id, slug)) => {
+                Some((book_id, slug, known_edition)) => {
                     let book_id = *book_id;
-                    // Fetch details for the edition to annotate (best effort).
-                    let (edition_id, edition_label) = match api.book_details(book_id) {
-                        Ok(Some(details)) => {
-                            let e = details.edition_for_isbn(&sg.isbn);
-                            (e.map(|e| e.id), e.map(|e| e.label()))
-                        }
-                        _ => (None, None),
+                    // Annotate with the batch-known edition when available; only
+                    // search-resolved books need a book_details call.
+                    let (edition_id, edition_label) = match known_edition {
+                        Some(ed) => (Some(ed.id), Some(ed.label())),
+                        None => match api.book_details(book_id) {
+                            Ok(Some(details)) => {
+                                let e = details.edition_for_isbn(&sg.isbn);
+                                (e.map(|e| e.id), e.map(|e| e.label()))
+                            }
+                            _ => (None, None),
+                        },
                     };
                     match shelf_by_book.get(&book_id) {
                         Some(ub) => (

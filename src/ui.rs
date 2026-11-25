@@ -636,6 +636,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             Target::Hardcover => "Loading Hardcover...",
         },
         AppStatus::LoadingStorygraph => "Loading Storygraph...",
+        AppStatus::ResolvingApi => "Resolving ISBNs via Hardcover API...",
         AppStatus::Complete => "Complete",
         AppStatus::Error(_) => "Error",
     };
@@ -643,19 +644,23 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let key_hints = match app.screen {
         Screen::ModeSelection => "↑/↓: Navigate | Enter: Select | Esc: Quit".to_string(),
         Screen::FileSelection => {
-            let active_text = match app.active_selection {
-                ActiveSelection::TargetFile => match app.target {
-                    Target::Goodreads => "Goodreads",
-                    Target::Hardcover => "Hardcover",
-                },
-                ActiveSelection::StorygraphFile => "Storygraph",
-            };
-            let api_hint = if app.target == Target::Hardcover {
-                format!(" | t: API fallback {}", if app.api_enabled { "on" } else { "off" })
+            if app.api_pending {
+                "Resolving via Hardcover API... | q: Quit".to_string()
             } else {
-                String::new()
-            };
-            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit{}", active_text, api_hint)
+                let active_text = match app.active_selection {
+                    ActiveSelection::TargetFile => match app.target {
+                        Target::Goodreads => "Goodreads",
+                        Target::Hardcover => "Hardcover",
+                    },
+                    ActiveSelection::StorygraphFile => "Storygraph",
+                };
+                let api_hint = if app.target == Target::Hardcover {
+                    format!(" | t: API fallback {}", if app.api_enabled { "on" } else { "off" })
+                } else {
+                    String::new()
+                };
+                format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit{}", active_text, api_hint)
+            }
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
         Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | t: API on/off | q: Quit".to_string(),

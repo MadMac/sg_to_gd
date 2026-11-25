@@ -3,6 +3,8 @@ use sg_to_gd::resolve::*;
 use sg_to_gd::utils::*;
 use std::fs;
 
+mod common;
+
 // ============================================================================
 // App Initialization Tests
 // ============================================================================
@@ -676,4 +678,120 @@ fn test_navigation_spans_api_items() {
     assert_eq!(app.current_match_index, 1, "clamped at review_total");
     app.previous_match();
     assert_eq!(app.current_match_index, 0);
+}
+
+// ============================================================================
+// Non-blocking API fallback (regression: process_files must not hang the TUI)
+// ============================================================================
+
+/// Fake Hardcover server that sleeps 1s before every response.
+fn start_slow_fake_hardcover() -> String {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        let (mut stream, _) = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let req = String::from_utf8_lossy(&common::read_request(&mut stream)).to_string();
+        std::thread::sleep(Duration::from_secs(1));
+        let body = if req.contains("editions(") {
+            r#"{"data":{"editions":[]}}"#
+        } else if req.contains("user_books") {
+            r#"{"data":{"me":[{"user_books":[]}]}}"#
+        } else if req.contains("search(") {
+            r#"{"data":{"search":{"results":[]}}}"#
+        } else {
+            r#"{"data":{"books":[]}}"#
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        if stream.write_all(resp.as_bytes()).is_err() {
+            break;
+        }
+    });
+    format!("http://{}/v1/graphql", addr)
+}
+
+#[test]
+fn test_process_files_does_not_block_on_slow_api() {
+    use std::time::{Duration, Instant};
+
+    let endpoint = start_slow_fake_hardcover();
+    let dir = tempfile::tempdir().unwrap();
+    let hc = dir.path().join("hc.csv");
+    let sg = dir.path().join("sg.csv");
+    fs::write(&hc, "Title,Author,ISBN 10,ISBN 13\nExisting,Auth,,1111111111111\n").unwrap();
+    fs::write(&sg, "ISBN/UID,Title,Author,Read Status\n2222222222,Miss Book,Auth,to-read\n").unwrap();
+
+    let mut app = App::new();
+    app.target = Target::Hardcover;
+    app.screen = Screen::FileSelection;
+    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.target_file = Some(hc.to_string_lossy().to_string());
+    app.storygraph_file = Some(sg.to_string_lossy().to_string());
+
+    let start = Instant::now();
+    app.process_files().unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(app.api_pending, "API fallback should be running in the background");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "process_files blocked the UI thread for {:?} (resolver runs several 1s requests)",
+        elapsed
+    );
+    assert_eq!(app.screen, Screen::FileSelection, "stays on file selection while resolving");
+
+    // Poll until the worker finishes; the screen must then advance
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.api_pending && Instant::now() < deadline {
+        app.poll_api_result();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!app.api_pending, "worker never finished");
+    assert_eq!(app.screen, Screen::Results, "no fuzzy matches -> straight to results");
+    assert_eq!(app.api_resolutions.len(), 1);
+    assert_eq!(app.api_resolutions[0].kind, ResolutionKind::Unresolved);
+}
+
+#[test]
+fn test_poll_api_result_applies_outcome_and_preseeds_review() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.api_resolutions.clear();
+    app.api_verdicts.clear();
+    app.screen = Screen::FileSelection;
+    app.fuzzy_matches.clear();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.api_rx = Some(rx);
+    app.api_pending = true;
+    tx.send(ResolveOutcome {
+        resolutions: vec![shelf_hit_resolution(1, "2222222222")],
+        skip_sg_indices: vec![1],
+        warnings: Vec::new(),
+        api_requests: 3,
+    })
+    .unwrap();
+
+    app.poll_api_result();
+    assert!(!app.api_pending);
+    assert!(app.api_ran);
+    assert_eq!(app.api_resolutions.len(), 1);
+    assert_eq!(app.api_verdicts.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.screen, Screen::DuplicateReview, "shelf-hit item forces the review screen");
+}
+
+#[test]
+fn test_process_files_ignored_while_api_pending() {
+    let mut app = App::new();
+    app.api_pending = true;
+    // No files selected: would error if it actually ran
+    assert!(app.process_files().is_ok());
 }

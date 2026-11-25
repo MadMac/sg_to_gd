@@ -9,6 +9,7 @@ pub enum AppStatus {
     Idle,
     LoadingGoodreads,
     LoadingStorygraph,
+    ResolvingApi,
     Complete,
     Error(String),
 }
@@ -74,6 +75,12 @@ pub struct App {
     /// Verdicts for API shelf-hit review items, keyed by their index in the
     /// shelf-hit list (virtual review index minus fuzzy_matches.len()).
     pub api_verdicts: HashMap<usize, DuplicateResolution>,
+    /// Test seam: (token, endpoint) used instead of env/.env + default endpoint.
+    pub api_override: Option<(String, String)>,
+    /// The API fallback runs on a worker thread; the UI polls this channel so
+    /// slow HTTP calls never block rendering.
+    pub api_pending: bool,
+    pub api_rx: Option<std::sync::mpsc::Receiver<crate::resolve::ResolveOutcome>>,
 }
 
 impl Default for App {
@@ -116,6 +123,9 @@ impl Default for App {
             api_resolutions: Vec::new(),
             api_warnings: Vec::new(),
             api_verdicts: HashMap::new(),
+            api_override: None,
+            api_pending: false,
+            api_rx: None,
         }
     }
 }
@@ -233,6 +243,9 @@ impl App {
     }
     
     pub fn process_files(&mut self) -> Result<(), String> {
+        if self.api_pending {
+            return Ok(()); // API fallback still running; poll_api_result will finish
+        }
         let target_file = self.target_file.as_ref().ok_or("No target file selected")?;
         let sg_file = self.storygraph_file.as_ref().ok_or("No Storygraph file selected")?;
         
@@ -279,12 +292,23 @@ impl App {
             Target::Hardcover => find_fuzzy_matches(&self.hardcover_rows, &self.storygraph_rows, 200),
         };
 
-        // Hardcover API fallback (read-only); suggestions are pre-set in the
-        // review, nothing is applied without confirmation.
-        self.run_api_fallback();
+        // Hardcover API fallback (read-only) runs on a worker thread so slow
+        // HTTP calls never block the UI; poll_api_result applies the outcome.
+        self.start_api_fallback();
 
+        if self.api_pending {
+            self.status = AppStatus::ResolvingApi;
+            self.message = "Resolving ISBNs via the Hardcover API...".to_string();
+            return Ok(());
+        }
+        self.finish_processing();
+
+        Ok(())
+    }
+
+    /// Decide the next screen once CSV matching (and any API fallback) is done.
+    fn finish_processing(&mut self) {
         self.progress = 100;
-
         if !self.fuzzy_matches.is_empty() || !self.shelf_hit_items().is_empty() {
             self.current_match_index = 0;
             self.status = AppStatus::Complete;
@@ -295,50 +319,40 @@ impl App {
             self.status = AppStatus::Complete;
             self.screen = Screen::Results;
         }
-
-        Ok(())
     }
 
-    /// Run the read-only API fallback for the current rows (Hardcover mode only,
-    /// when enabled and a token is available) and pre-seed review suggestions.
-    pub fn run_api_fallback(&mut self) {
+    /// Start the read-only API fallback on a worker thread (Hardcover mode only,
+    /// when enabled and a token is available). Never blocks: poll_api_result
+    /// applies the outcome when it arrives.
+    pub fn start_api_fallback(&mut self) {
         self.api_ran = false;
         self.api_resolutions.clear();
         self.api_warnings.clear();
         self.api_verdicts.clear();
         self.resolutions.clear();
+        self.api_pending = false;
+        self.api_rx = None;
         if self.target == Target::Hardcover && self.api_enabled {
-            match crate::hardcover_api::load_api_token() {
+            let token = match &self.api_override {
+                Some((token, _)) => Ok(token.clone()),
+                None => crate::hardcover_api::load_api_token(),
+            };
+            match token {
                 Ok(token) => {
-                    let api = crate::hardcover_api::HttpHardcoverApi::new(token);
-                    let outcome = crate::resolve::resolve(
-                        &api,
-                        &self.hardcover_rows,
-                        &self.storygraph_rows,
-                        &self.fuzzy_matches,
-                    );
-                    self.api_warnings = outcome.warnings;
-                    self.api_resolutions = outcome.resolutions;
-                    self.api_ran = true;
-                    // Pre-seed fuzzy match resolutions from API suggestions
-                    for (mi, m) in self.fuzzy_matches.iter().enumerate() {
-                        if let Some(r) = self
-                            .api_resolutions
-                            .iter()
-                            .find(|r| r.sg_index == m.storygraph_index)
-                        {
-                            self.resolutions.insert(mi, r.suggestion);
-                        }
-                    }
-                    // Pre-seed shelf-hit review items with their suggestion
-                    let suggestions: Vec<DuplicateResolution> = self
-                        .shelf_hit_items()
-                        .into_iter()
-                        .map(|r| r.suggestion)
-                        .collect();
-                    for (i, s) in suggestions.into_iter().enumerate() {
-                        self.api_verdicts.insert(i, s);
-                    }
+                    let hc_rows = self.hardcover_rows.clone();
+                    let sg_rows = self.storygraph_rows.clone();
+                    let fuzzy = self.fuzzy_matches.clone();
+                    let endpoint_override = self.api_override.as_ref().map(|(_, e)| e.clone());
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let api = match &endpoint_override {
+                            Some(endpoint) => crate::hardcover_api::HttpHardcoverApi::with_endpoint(token, endpoint),
+                            None => crate::hardcover_api::HttpHardcoverApi::new(token),
+                        };
+                        let _ = tx.send(crate::resolve::resolve(&api, &hc_rows, &sg_rows, &fuzzy));
+                    });
+                    self.api_rx = Some(rx);
+                    self.api_pending = true;
                 }
                 Err(e) => {
                     self.api_warnings.push(e);
@@ -347,13 +361,74 @@ impl App {
         }
     }
 
+    /// Poll the API fallback worker; when the outcome arrives, apply it and
+    /// advance the screen (or refresh the review if already reviewing).
+    pub fn poll_api_result(&mut self) {
+        if !self.api_pending {
+            return;
+        }
+        let Some(rx) = &self.api_rx else { return };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.api_pending = false;
+                self.api_rx = None;
+                self.apply_api_outcome(outcome);
+                if self.screen == Screen::DuplicateReview {
+                    self.current_match_index = 0;
+                } else {
+                    self.finish_processing();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.api_pending = false;
+                self.api_rx = None;
+                self.api_warnings
+                    .push("Hardcover API worker stopped unexpectedly; using CSV-only results".to_string());
+                if self.screen != Screen::DuplicateReview {
+                    self.finish_processing();
+                }
+            }
+        }
+    }
+
+    /// Store an API outcome and pre-seed review suggestions from it.
+    fn apply_api_outcome(&mut self, outcome: crate::resolve::ResolveOutcome) {
+        self.api_warnings = outcome.warnings;
+        self.api_resolutions = outcome.resolutions;
+        self.api_ran = true;
+        // Pre-seed fuzzy match resolutions from API suggestions
+        for (mi, m) in self.fuzzy_matches.iter().enumerate() {
+            if let Some(r) = self
+                .api_resolutions
+                .iter()
+                .find(|r| r.sg_index == m.storygraph_index)
+            {
+                self.resolutions.insert(mi, r.suggestion);
+            }
+        }
+        // Pre-seed shelf-hit review items with their suggestion
+        let suggestions: Vec<DuplicateResolution> =
+            self.shelf_hit_items().into_iter().map(|r| r.suggestion).collect();
+        for (i, s) in suggestions.into_iter().enumerate() {
+            self.api_verdicts.insert(i, s);
+        }
+    }
+
     /// Toggle the read-only Hardcover API fallback for this run. On the review
-    /// screen the resolution is re-run (or cleared) immediately.
+    /// screen the resolution is re-run (or cleared) in the background.
     pub fn toggle_api_fallback(&mut self) {
         self.api_enabled = !self.api_enabled;
         if self.screen == Screen::DuplicateReview {
             self.current_match_index = 0;
-            self.run_api_fallback();
+            self.start_api_fallback();
+            if !self.api_pending {
+                // fallback disabled or no token: back to pure CSV review
+                self.api_resolutions.clear();
+                self.api_warnings.clear();
+                self.api_verdicts.clear();
+                self.resolutions.clear();
+            }
         }
     }
 
@@ -451,6 +526,8 @@ impl App {
             self.api_warnings.clear();
             self.api_verdicts.clear();
             self.api_ran = false;
+            self.api_pending = false;
+            self.api_rx = None;
         } else {
             self.screen = Screen::FileSelection;
         }

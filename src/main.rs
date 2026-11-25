@@ -179,12 +179,14 @@ fn tui_mode() -> Result<(), Box<dyn std::error::Error>> {
     
     while app.running {
         terminal.draw(|f| ui::draw(f, &app))?;
-        
+
         if crossterm::event::poll(Duration::from_millis(100))? {
             if let crossterm::event::Event::Key(key) = crossterm::event::read()? {
                 handler::handle_key(&mut app, key.code);
             }
         }
+        // Apply the API fallback outcome whenever the worker finishes
+        app.poll_api_result();
     }
     
     disable_raw_mode()?;

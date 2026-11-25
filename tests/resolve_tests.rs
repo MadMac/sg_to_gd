@@ -168,10 +168,11 @@ fn test_batch_hit_on_live_shelf_suggests_skip() {
     assert!(r.evidence.contains("edition 100"));
     assert_eq!(r.link.as_deref(), Some("https://hardcover.app/id/book/42"), "audit links must be permanent /id/ links");
     assert_eq!(r.book_slug.as_deref(), Some("the-book"));
-    // batch first, shelf fetched once
+    // batch first, shelf fetched once, no per-book details call for a batch hit
     let calls = api.calls();
     assert!(calls[0].starts_with("editions_by_isbns"));
     assert_eq!(calls.iter().filter(|c| *c == "my_user_books").count(), 1);
+    assert!(!calls.iter().any(|c| c.starts_with("book_details")), "batch hit already knows the edition: {:?}", calls);
 }
 
 #[test]
