@@ -24,17 +24,25 @@ struct CliOptions {
     no_api: bool,
     /// --audit-log <path>: write API resolution log
     audit_log: Option<String>,
+    /// --no-write: never issue API mutations (edition switch / dedup)
+    no_write: bool,
+    /// --dedup: also apply the destructive duplicate-shelf-entry deletions
+    dedup: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut no_api = false;
     let mut audit_log: Option<String> = None;
+    let mut no_write = false;
+    let mut dedup = false;
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
             "--no-api" => no_api = true,
+            "--no-write" => no_write = true,
+            "--dedup" => dedup = true,
             "--audit-log" => {
                 i += 1;
                 audit_log = Some(
@@ -69,7 +77,7 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             (t, &positional[1..])
         }
         _ => {
-            return Err("usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--audit-log <path>]".to_string());
+            return Err("usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--audit-log <path>]".to_string());
         }
     };
 
@@ -79,6 +87,8 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
         storygraph_file: files[1].to_string(),
         no_api,
         audit_log,
+        no_write,
+        dedup,
     })
 }
 
@@ -87,7 +97,7 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     use utils::{get_goodreads_rows, get_hardcover_rows, get_storygraph_rows, get_storygraph_rows_with_indices,
                find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, save_export, save_hardcover_export,
                generate_output_filename_with_mode, selected_source_indices, StorygraphCsv};
-    use resolve::{resolve, save_audit_log, ResolutionKind};
+    use resolve::{resolve, ResolutionKind};
 
     let target_contents = fs::read_to_string(&opts.target_file)?;
     let storygraph_contents = fs::read_to_string(&opts.storygraph_file)?;
@@ -109,9 +119,12 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
             let sg_rows: Vec<utils::StorygraphRow> =
                 indexed_storygraph_rows.iter().map(|(_, r)| r.clone()).collect();
 
-            // API fallback (read-only): resolve ISBN misses against the Hardcover
-            // API when a token is present and --no-api was not passed.
+            // API fallback: resolve ISBN misses against the Hardcover API when a
+            // token is present and --no-api was not passed; then apply the opt-in
+            // writes (edition switch always, dedup only with --dedup) unless
+            // --no-write was passed.
             let mut skip_cleaned_indices: Vec<usize> = Vec::new();
+            let mut all_writes_failed = false;
             if !opts.no_api {
                 match hardcover_api::load_api_token() {
                     Ok(token) => {
@@ -137,11 +150,47 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                                     "API fallback: {} ISBN(s) not in the CSV checked via Hardcover API ({} requests): {} already on your shelf (excluded), {} catalog-only, {} unresolved",
                                     outcome.resolutions.len(), outcome.api_requests, shelf, catalog, unresolved
                                 );
-                                if let Some(path) = &opts.audit_log {
-                                    save_audit_log(&outcome, path)?;
-                                    println!("Audit log written to {}", path);
-                                }
                             }
+
+                            // Opt-in writes: edition switches are auto-applied; the
+                            // destructive duplicate deletions need --dedup; --no-write
+                            // disables all mutations for the run.
+                            let total_actions: usize = outcome.resolutions.iter().map(|r| r.plan.len()).sum();
+                            let planned = resolve::collect_planned_actions(&outcome, !opts.no_write, opts.dedup);
+                            let mut write_outcome: Option<resolve::WriteOutcome> = None;
+                            if !planned.is_empty() {
+                                let wo = resolve::apply_writes(&api, &planned);
+                                for w in &wo.warnings {
+                                    eprintln!("Warning: {}", w);
+                                }
+                                let skipped = total_actions.saturating_sub(wo.attempted);
+                                println!(
+                                    "API writes: {} applied, {} failed, {} not attempted{}",
+                                    wo.applied,
+                                    wo.failed,
+                                    skipped,
+                                    if opts.dedup { "" } else { " (deletes require --dedup)" }
+                                );
+                                // Exit non-zero only when writes were requested and
+                                // every single one failed for real (a read-only token
+                                // just gets the scope warning — checked after the export).
+                                if wo.attempted > 0 && wo.applied == 0 && !wo.scope_disabled {
+                                    all_writes_failed = true;
+                                }
+                                write_outcome = Some(wo);
+                            }
+
+                            if let Some(path) = &opts.audit_log
+                                && (!outcome.resolutions.is_empty() || write_outcome.is_some())
+                            {
+                                let mut rows = resolve::audit_rows(&outcome);
+                                if let Some(wo) = &write_outcome {
+                                    rows.extend(resolve::write_audit_rows(wo));
+                                }
+                                resolve::save_audit_rows(&rows, path)?;
+                                println!("Audit log written to {}", path);
+                            }
+
                             skip_cleaned_indices = outcome.skip_sg_indices;
                         }
                     }
@@ -161,6 +210,12 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
             let source_indices = selected_source_indices(&export_rows);
             save_hardcover_export(&storygraph_csv, &source_indices, &output_filename)?;
             println!("Exported {} books to {}", export_rows.len(), output_filename);
+            // The export is never blocked by write failures; exit non-zero only
+            // when writes were requested and every single one failed.
+            if all_writes_failed {
+                eprintln!("All requested API writes failed; the CSV export was still written.");
+                std::process::exit(1);
+            }
         }
     }
 
@@ -197,13 +252,16 @@ fn tui_mode() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_usage() -> ! {
-    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--audit-log <path>]");
+    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--no-write] [--dedup] [--audit-log <path>]");
     eprintln!("       sg_to_gd <target_file> <storygraph_file> (defaults to Goodreads mode)");
     eprintln!("       sg_to_gd            (interactive TUI mode)");
     eprintln!();
     eprintln!("Hardcover mode: when HARDCOVER_API_TOKEN is set (env or .env), ISBNs not found in the");
-    eprintln!("Hardcover CSV are resolved read-only against the Hardcover API (scopes: read:me, read:library,");
-    eprintln!("read:catalog). --no-api forces CSV-only; --audit-log writes the API resolutions to a CSV.");
+    eprintln!("Hardcover CSV are resolved against the Hardcover API (scopes: read:me, read:library,");
+    eprintln!("read:catalog). With the additional write:library scope, shelf entries found under a");
+    eprintln!("different edition are switched to the Storygraph edition, and --dedup also removes");
+    eprintln!("duplicate shelf entries. --no-api forces CSV-only; --no-write disables all writes;");
+    eprintln!("--audit-log writes the API resolutions and applied writes to a CSV.");
     std::process::exit(1);
 }
 

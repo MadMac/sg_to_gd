@@ -39,3 +39,7 @@ _Avoid_: sync result, API verdict
 **Live shelf check**:
 The lazy, once-per-run, cached fetch of the user's own shelves (`me.user_books`, all statuses) used to catch books the Hardcover CSV export missed (e.g. stale export or different edition's ISBN).
 _Avoid_: shelf sync, library fetch
+
+**Edition switch**:
+Setting a Shelf entry's Edition to the catalog Edition carrying the Storygraph row's ISBN. Only possible via the API (`update_user_books_by_pk` with `_set: { edition_id }`, needs `write:library`) — never via CSV. Applied only after user confirmation.
+_Avoid_: edition change (ambiguous), CSV edition edit

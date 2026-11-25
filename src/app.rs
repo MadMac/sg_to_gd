@@ -1,4 +1,12 @@
-use crate::resolve::{ApiResolution, ResolutionKind};
+use crate::resolve::{ApiResolution, PlanAction, ResolutionKind};
+
+/// Key into `App::plan_verdicts`: which Storygraph row and which of its planned
+/// write actions the verdict applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlanKey {
+    pub sg_index: usize,
+    pub action_idx: usize,
+}
 use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows_with_indices, save_export, save_hardcover_export, selected_source_indices, validate_file};
 use std::collections::HashMap;
 use ratatui::widgets::ListState;
@@ -98,6 +106,11 @@ pub struct App {
     /// Verdicts for API shelf-hit review items, keyed by their index in the
     /// shelf-hit list (virtual review index minus fuzzy_matches.len()).
     pub api_verdicts: HashMap<usize, DuplicateResolution>,
+    /// Write-plan toggles keyed by PlanKey; absent = default (switches selected,
+    /// deletes unselected).
+    pub plan_verdicts: HashMap<PlanKey, bool>,
+    /// One-line summary of the applied writes, shown in the status bar.
+    pub write_summary: Option<String>,
     /// Test seam: (token, endpoint) used instead of env/.env + default endpoint.
     pub api_override: Option<(String, String)>,
     /// The API fallback runs on a worker thread; the UI polls this channel so
@@ -148,6 +161,8 @@ impl Default for App {
             api_resolutions: Vec::new(),
             api_warnings: Vec::new(),
             api_verdicts: HashMap::new(),
+            plan_verdicts: HashMap::new(),
+            write_summary: None,
             api_override: None,
             api_pending: false,
             api_rx: None,
@@ -355,6 +370,8 @@ impl App {
         self.api_resolutions.clear();
         self.api_warnings.clear();
         self.api_verdicts.clear();
+        self.plan_verdicts.clear();
+        self.write_summary = None;
         self.resolutions.clear();
         self.api_pending = false;
         self.api_rx = None;
@@ -490,6 +507,120 @@ impl App {
         self.api_resolutions.iter().find(|r| r.sg_index == sg_index)
     }
 
+    /// The API resolution for the review item at the current virtual index
+    /// (fuzzy match or shelf-hit item), if any.
+    pub fn current_item_resolution(&self) -> Option<&ApiResolution> {
+        if self.current_match_index < self.fuzzy_matches.len() {
+            let sg = self.fuzzy_matches[self.current_match_index].storygraph_index;
+            self.api_resolution_for_sg(sg)
+        } else {
+            self.shelf_hit_items()
+                .get(self.current_match_index - self.fuzzy_matches.len())
+                .copied()
+        }
+    }
+
+    /// Whether a planned write action is selected (default: switches yes, deletes no).
+    pub fn plan_action_selected(&self, sg_index: usize, action_idx: usize, action: &PlanAction) -> bool {
+        self.plan_verdicts
+            .get(&PlanKey { sg_index, action_idx })
+            .copied()
+            .unwrap_or_else(|| action.default_selected())
+    }
+
+    /// Toggle all plan actions of the current review item of the given kind:
+    /// `want_delete == false` toggles edition switches, `true` toggles dedup deletes.
+    pub fn toggle_plan_actions(&mut self, want_delete: bool) {
+        let Some(r) = self.current_item_resolution() else { return };
+        let sg_index = r.sg_index;
+        let plan: Vec<(bool, bool)> = r
+            .plan
+            .iter()
+            .map(|a| (a.is_delete(), a.default_selected()))
+            .collect();
+        for (j, (is_del, def)) in plan.into_iter().enumerate() {
+            if is_del == want_delete {
+                let key = PlanKey { sg_index, action_idx: j };
+                let cur = self.plan_verdicts.get(&key).copied().unwrap_or(def);
+                self.plan_verdicts.insert(key, !cur);
+            }
+        }
+    }
+
+    /// Build an API client from the test override or the env/.env token.
+    fn make_api_client(&self) -> Option<crate::hardcover_api::HttpHardcoverApi> {
+        let token = match &self.api_override {
+            Some((t, _)) => t.clone(),
+            None => crate::hardcover_api::load_api_token().ok()?,
+        };
+        Some(match &self.api_override {
+            Some((_, e)) => crate::hardcover_api::HttpHardcoverApi::with_endpoint(token, e),
+            None => crate::hardcover_api::HttpHardcoverApi::new(token),
+        })
+    }
+
+    /// Apply the confirmed write plans (edition switches / dedup deletes) for
+    /// rows whose review verdict is Skip (the default for shelf hits). Called
+    /// from apply_resolutions_and_continue, after the review, before the export.
+    fn apply_confirmed_writes(&mut self) {
+        if self.target != Target::Hardcover || !self.api_ran {
+            return;
+        }
+        let fuzzy_idx: HashMap<usize, usize> = self
+            .fuzzy_matches
+            .iter()
+            .enumerate()
+            .map(|(mi, m)| (m.storygraph_index, mi))
+            .collect();
+        let shelf_items = self.shelf_hit_items();
+        let mut actions: Vec<crate::resolve::PlannedAction> = Vec::new();
+        let mut deselected = 0usize;
+        for r in &self.api_resolutions {
+            if r.plan.is_empty() {
+                continue;
+            }
+            // A row kept in the export (verdict Keep) gets no shelf writes —
+            // switching its edition while re-importing would duplicate it.
+            let verdict = if let Some(mi) = fuzzy_idx.get(&r.sg_index) {
+                self.resolutions.get(mi).copied()
+            } else {
+                shelf_items
+                    .iter()
+                    .position(|s| s.sg_index == r.sg_index)
+                    .and_then(|i| self.api_verdicts.get(&i).copied())
+            };
+            if verdict == Some(DuplicateResolution::KeepBoth) {
+                continue;
+            }
+            for (j, a) in r.plan.iter().enumerate() {
+                if self.plan_action_selected(r.sg_index, j, a) {
+                    actions.push(crate::resolve::PlannedAction {
+                        sg_index: r.sg_index,
+                        title: r.title.clone().unwrap_or_default(),
+                        isbn: r.isbn.clone(),
+                        action: a.clone(),
+                    });
+                } else {
+                    deselected += 1;
+                }
+            }
+        }
+        if actions.is_empty() {
+            return;
+        }
+        let Some(api) = self.make_api_client() else { return };
+        let wo = crate::resolve::apply_writes(&api, &actions);
+        self.write_summary = Some(format!(
+            "Writes: {} applied, {} failed, {} skipped",
+            wo.applied,
+            wo.failed,
+            deselected + actions.len().saturating_sub(wo.attempted)
+        ));
+        for w in wo.warnings {
+            self.api_warnings.push(w);
+        }
+    }
+
     /// Total review items: fuzzy matches followed by API shelf-hit items.
     pub fn review_total(&self) -> usize {
         self.fuzzy_matches.len() + self.shelf_hit_items().len()
@@ -566,6 +697,8 @@ impl App {
             self.api_resolutions.clear();
             self.api_warnings.clear();
             self.api_verdicts.clear();
+            self.plan_verdicts.clear();
+            self.write_summary = None;
             self.api_ran = false;
             self.api_pending = false;
             self.api_rx = None;
@@ -674,12 +807,17 @@ impl App {
             }
         }
 
+        // Apply confirmed writes (edition switch / dedup) before the export is
+        // built — needs fuzzy_matches/api_verdicts, so it runs before the clears.
+        self.apply_confirmed_writes();
+
         self.export_rows = self.find_missing_rows_filtered(|idx| !sg_indices_to_skip.contains(&idx));
         self.output_file = Some(generate_output_filename_with_mode(self.target));
         self.screen = Screen::Results;
         self.fuzzy_matches.clear();
         self.resolutions.clear();
         self.api_verdicts.clear();
+        self.plan_verdicts.clear();
         self.current_match_index = 0;
     }
     

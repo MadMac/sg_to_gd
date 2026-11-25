@@ -6,8 +6,8 @@
 //! (TUI) or directly (CLI).
 
 use crate::hardcover_api::{
-    BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, book_link, edition_link,
-    status_name,
+    BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, WRITE_SCOPE, book_link,
+    edition_link, is_missing_scope, status_name,
 };
 use crate::utils::{DuplicateResolution, FuzzyMatch, StorygraphRow, TargetBook, check_if_exists_already, isbn_variants};
 use fuzzy_matcher::FuzzyMatcher;
@@ -38,6 +38,72 @@ impl ResolutionKind {
 
 /// The API's answer for one Storygraph row: a suggested verdict plus
 /// human-readable evidence (shelf status, edition, permanent link).
+/// A write action planned for one shelf-hit row. Applied only after user
+/// confirmation (TUI) or per CLI flags; never silently.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanAction {
+    /// Switch the shelf entry's edition to the catalog edition carrying the
+    /// Storygraph ISBN. Only `edition_id` is set — status/rating/review survive.
+    SwitchEdition {
+        user_book_id: i64,
+        from_edition_id: i64,
+        to_edition_id: i64,
+        to_label: String,
+    },
+    /// Delete a duplicate shelf entry for the same Book (irreversible for the
+    /// row: its rating/review/progress are lost; the reading journal survives).
+    DeleteDuplicate {
+        user_book_id: i64,
+        edition_id: i64,
+    },
+}
+
+impl PlanAction {
+    pub fn kind_str(&self) -> &'static str {
+        match self {
+            PlanAction::SwitchEdition { .. } => "change_edition",
+            PlanAction::DeleteDuplicate { .. } => "delete_duplicate",
+        }
+    }
+
+    pub fn is_delete(&self) -> bool {
+        matches!(self, PlanAction::DeleteDuplicate { .. })
+    }
+
+    /// Review-screen default: switches pre-selected, deletes opt-in (destructive).
+    pub fn default_selected(&self) -> bool {
+        !self.is_delete()
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            PlanAction::SwitchEdition {
+                user_book_id,
+                from_edition_id,
+                to_edition_id,
+                to_label,
+            } => format!(
+                "switch edition of shelf entry {} from edition {} ({}) to {} — {} ({})",
+                user_book_id,
+                from_edition_id,
+                edition_link(*from_edition_id),
+                to_edition_id,
+                to_label,
+                edition_link(*to_edition_id)
+            ),
+            PlanAction::DeleteDuplicate {
+                user_book_id,
+                edition_id,
+            } => format!(
+                "delete duplicate shelf entry {} (edition {}, {}) — irreversible: this row's rating/review/progress are lost (the reading journal survives)",
+                user_book_id,
+                edition_id,
+                edition_link(*edition_id)
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiResolution {
     /// Index into the cleaned Storygraph row list (same indexing as FuzzyMatch).
@@ -56,6 +122,9 @@ pub struct ApiResolution {
     pub shelf_status_id: Option<i64>,
     /// Permanent Hardcover link (hardcover.app/id/book/{id}).
     pub link: Option<String>,
+    /// Write actions planned for this row (empty unless a shelf hit needs an
+    /// edition switch and/or dedup).
+    pub plan: Vec<PlanAction>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -70,7 +139,9 @@ pub struct ResolveOutcome {
     pub api_requests: u64,
 }
 
-/// One row of the optional audit log.
+/// One row of the optional audit log. Resolution rows leave the write columns
+/// empty; write rows (kind `change_edition`/`delete_duplicate`) leave
+/// `suggestion`/`book_slug`/`shelf_status` empty.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditRow {
     pub sg_index: usize,
@@ -83,6 +154,10 @@ pub struct AuditRow {
     pub edition_id: String,
     pub shelf_status: String,
     pub link: String,
+    pub user_book_id: String,
+    pub from_edition_id: String,
+    pub to_edition_id: String,
+    pub result: String,
 }
 
 pub fn audit_rows(outcome: &ResolveOutcome) -> Vec<AuditRow> {
@@ -107,15 +182,72 @@ pub fn audit_rows(outcome: &ResolveOutcome) -> Vec<AuditRow> {
             edition_id: r.edition_id.map(|i| i.to_string()).unwrap_or_default(),
             shelf_status: r.shelf_status_id.map(status_name).unwrap_or("").to_string(),
             link: r.link.clone().unwrap_or_default(),
+            user_book_id: String::new(),
+            from_edition_id: String::new(),
+            to_edition_id: String::new(),
+            result: String::new(),
         })
         .collect()
 }
 
-/// Write the audit log CSV (only called when the API resolved something).
-pub fn save_audit_log(outcome: &ResolveOutcome, filename: &str) -> Result<(), String> {
+/// Audit rows for applied/skipped write actions.
+pub fn write_audit_rows(outcome: &WriteOutcome) -> Vec<AuditRow> {
+    outcome
+        .results
+        .iter()
+        .map(|r| {
+            let (user_book_id, from_edition_id, to_edition_id, edition_id, link) = match &r.action {
+                PlanAction::SwitchEdition {
+                    user_book_id,
+                    from_edition_id,
+                    to_edition_id,
+                    ..
+                } => (
+                    user_book_id.to_string(),
+                    from_edition_id.to_string(),
+                    to_edition_id.to_string(),
+                    to_edition_id.to_string(),
+                    edition_link(*to_edition_id),
+                ),
+                PlanAction::DeleteDuplicate {
+                    user_book_id,
+                    edition_id,
+                } => (
+                    user_book_id.to_string(),
+                    String::new(),
+                    String::new(),
+                    edition_id.to_string(),
+                    edition_link(*edition_id),
+                ),
+            };
+            AuditRow {
+                sg_index: r.sg_index,
+                title: r.title.clone(),
+                isbn: r.isbn.clone(),
+                kind: r.action.kind_str().to_string(),
+                suggestion: "apply".to_string(),
+                evidence: r.action.describe(),
+                book_slug: String::new(),
+                edition_id,
+                shelf_status: String::new(),
+                link,
+                user_book_id,
+                from_edition_id,
+                to_edition_id,
+                result: match &r.error {
+                    None => "applied".to_string(),
+                    Some(e) => format!("failed: {}", e),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Write audit rows (resolutions and/or write results) to a CSV file.
+pub fn save_audit_rows(rows: &[AuditRow], filename: &str) -> Result<(), String> {
     let file = std::fs::File::create(filename).map_err(|e| e.to_string())?;
     let mut writer = csv::Writer::from_writer(file);
-    for row in audit_rows(outcome) {
+    for row in rows {
         writer.serialize(row).map_err(|e| e.to_string())?;
     }
     writer.flush().map_err(|e| e.to_string())?;
@@ -202,6 +334,10 @@ pub fn resolve_with_progress<T: TargetBook>(
             return outcome;
         }
     };
+    // Lowest id wins when several usable editions carry the same ISBN, so the
+    // switch target is deterministic regardless of API row order.
+    let mut editions = editions;
+    editions.sort_by_key(|e| e.id);
     let mut edition_by_isbn: HashMap<String, Edition> = HashMap::new();
     for ed in editions.into_iter().filter(|e| e.is_usable()) {
         for v in isbn_variants(&ed.isbn_13).into_iter().chain(isbn_variants(&ed.isbn_10)) {
@@ -270,89 +406,148 @@ pub fn resolve_with_progress<T: TargetBook>(
         }
     };
 
-    let shelf_by_book: HashMap<i64, &UserBook> =
-        shelf.iter().map(|ub| (ub.book_id, ub)).collect();
+    // Group shelf entries per Book (a Book can have several entries after
+    // duplicate-prone imports — that's what dedup collapses).
+    let mut shelf_by_book: HashMap<i64, Vec<&UserBook>> = HashMap::new();
+    for ub in &shelf {
+        shelf_by_book.entry(ub.book_id).or_default().push(ub);
+    }
     progress(total, total, api.request_count());
 
     for &i in &misses {
         let sg = &sg_rows[i];
         let ambiguous_here = ambiguous.get(&i).copied().unwrap_or(0) >= 2;
-        let (kind, suggestion, mut evidence, book_id, book_slug, edition_id, shelf_status_id) =
-            match resolved_book.get(&i) {
-                Some((book_id, slug, known_edition)) => {
-                    let book_id = *book_id;
-                    // Annotate with the batch-known edition when available; only
-                    // search-resolved books need a book_details call.
-                    let (edition_id, edition_label) = match known_edition {
-                        Some(ed) => (Some(ed.id), Some(ed.label())),
-                        None => match api.book_details(book_id) {
-                            Ok(Some(details)) => {
-                                let e = details.edition_for_isbn(&sg.isbn);
-                                (e.map(|e| e.id), e.map(|e| e.label()))
+        let mut rr = match resolved_book.get(&i) {
+            Some((book_id, slug, known_edition)) => {
+                let book_id = *book_id;
+                // One book_details call when the batch lookup didn't already
+                // identify the edition (search-resolved books).
+                let details = if known_edition.is_none() {
+                    api.book_details(book_id).ok().flatten()
+                } else {
+                    None
+                };
+                // Switch target: the usable catalog edition carrying the
+                // Storygraph ISBN (exact match only, lowest id on ties — no
+                // default-edition fallback for a switch).
+                let target_edition: Option<Edition> = match known_edition {
+                    Some(ed) => Some(ed.clone()),
+                    None => details.as_ref().and_then(|d| {
+                        d.editions
+                            .iter()
+                            .filter(|e| e.is_usable() && e.matches_isbn(&sg.isbn))
+                            .min_by_key(|e| e.id)
+                            .cloned()
+                    }),
+                };
+                // Annotation edition for catalog hits (default-edition fallback ok).
+                let (ann_id, ann_label) = match known_edition {
+                    Some(ed) => (Some(ed.id), Some(ed.label())),
+                    None => details
+                        .as_ref()
+                        .and_then(|d| d.edition_for_isbn(&sg.isbn))
+                        .map(|e| (Some(e.id), Some(e.label())))
+                        .unwrap_or((None, None)),
+                };
+                match shelf_by_book.get(&book_id) {
+                    Some(ubs) if !ubs.is_empty() => {
+                        let surv = pick_survivor(ubs, target_edition.as_ref().map(|e| e.id));
+                        let sub = ubs[surv];
+                        // Dedup is unconditional: one shelf entry per Book survives.
+                        // The switch only happens when a target edition exists
+                        // and differs from the survivor's current one.
+                        let mut plan = Vec::new();
+                        if let Some(t) = &target_edition
+                            && sub.edition_id != t.id
+                        {
+                            plan.push(PlanAction::SwitchEdition {
+                                user_book_id: sub.id,
+                                from_edition_id: sub.edition_id,
+                                to_edition_id: t.id,
+                                to_label: t.label(),
+                            });
+                        }
+                        for (idx, ub) in ubs.iter().enumerate() {
+                            if idx != surv {
+                                plan.push(PlanAction::DeleteDuplicate {
+                                    user_book_id: ub.id,
+                                    edition_id: ub.edition_id,
+                                });
                             }
-                            _ => (None, None),
-                        },
-                    };
-                    match shelf_by_book.get(&book_id) {
-                        Some(ub) => (
-                            ResolutionKind::ShelfHit,
-                            DuplicateResolution::SkipStorygraph,
-                            shelf_hit_evidence(ub),
-                            Some(book_id),
-                            Some(slug.clone()),
-                            Some(ub.edition_id),
-                            Some(ub.status_id),
-                        ),
-                        None => (
-                            ResolutionKind::CatalogHit,
-                            DuplicateResolution::KeepBoth,
-                            format!(
-                                "found in Hardcover catalog as book {} — {}",
-                                book_id,
-                                match (&edition_id, &edition_label) {
-                                    (Some(eid), Some(label)) => format!("{} ({})", label, edition_link(*eid)),
-                                    (Some(eid), None) => format!("edition {} ({})", eid, edition_link(*eid)),
-                                    _ => "edition unknown".to_string(),
-                                }
-                            ),
-                            Some(book_id),
-                            Some(slug.clone()),
-                            edition_id,
-                            None,
-                        ),
+                        }
+                        let mut evidence = shelf_hit_evidence(sub);
+                        if target_edition.is_none() {
+                            evidence = format!(
+                                "{}; no Hardcover edition carries ISBN {} — keeping current edition",
+                                evidence,
+                                if sg.isbn.is_empty() { "<none>" } else { &sg.isbn }
+                            );
+                        }
+                        RowResolution {
+                            kind: ResolutionKind::ShelfHit,
+                            suggestion: DuplicateResolution::SkipStorygraph,
+                            evidence,
+                            book_id: Some(book_id),
+                            book_slug: Some(slug.clone()),
+                            edition_id: Some(sub.edition_id),
+                            shelf_status_id: Some(sub.status_id),
+                            plan,
+                        }
                     }
-                }
-                None => {
-                    // No catalog identity; still a shelf hit if a shelf entry's
-                    // edition carries this ISBN directly.
-                    match shelf.iter().find(|ub| ub.matches_isbn(&sg.isbn)) {
-                        Some(ub) => (
-                            ResolutionKind::ShelfHit,
-                            DuplicateResolution::SkipStorygraph,
-                            shelf_hit_evidence(ub),
-                            Some(ub.book_id),
-                            None,
-                            Some(ub.edition_id),
-                            Some(ub.status_id),
+                    _ => RowResolution {
+                        kind: ResolutionKind::CatalogHit,
+                        suggestion: DuplicateResolution::KeepBoth,
+                        evidence: format!(
+                            "found in Hardcover catalog as book {} — {}",
+                            book_id,
+                            match (&ann_id, &ann_label) {
+                                (Some(eid), Some(label)) => format!("{} ({})", label, edition_link(*eid)),
+                                (Some(eid), None) => format!("edition {} ({})", eid, edition_link(*eid)),
+                                _ => "edition unknown".to_string(),
+                            }
                         ),
-                        None => (
-                            ResolutionKind::Unresolved,
-                            DuplicateResolution::KeepBoth,
-                            "not found in Hardcover catalog — unresolved via API".to_string(),
-                            None,
-                            None,
-                            None,
-                            None,
-                        ),
-                    }
+                        book_id: Some(book_id),
+                        book_slug: Some(slug.clone()),
+                        edition_id: ann_id,
+                        shelf_status_id: None,
+                        plan: Vec::new(),
+                    },
                 }
-            };
+            }
+            None => {
+                // No catalog identity; still a shelf hit if a shelf entry's
+                // edition carries this ISBN directly (then it is already the
+                // right edition — no switch possible or needed).
+                match shelf.iter().find(|ub| ub.matches_isbn(&sg.isbn)) {
+                    Some(ub) => RowResolution {
+                        kind: ResolutionKind::ShelfHit,
+                        suggestion: DuplicateResolution::SkipStorygraph,
+                        evidence: shelf_hit_evidence(ub),
+                        book_id: Some(ub.book_id),
+                        book_slug: None,
+                        edition_id: Some(ub.edition_id),
+                        shelf_status_id: Some(ub.status_id),
+                        plan: Vec::new(),
+                    },
+                    None => RowResolution {
+                        kind: ResolutionKind::Unresolved,
+                        suggestion: DuplicateResolution::KeepBoth,
+                        evidence: "not found in Hardcover catalog — unresolved via API".to_string(),
+                        book_id: None,
+                        book_slug: None,
+                        edition_id: None,
+                        shelf_status_id: None,
+                        plan: Vec::new(),
+                    },
+                }
+            }
+        };
 
         if ambiguous_here {
-            evidence = format!("ambiguous fuzzy match; {}", evidence);
+            rr.evidence = format!("ambiguous fuzzy match; {}", rr.evidence);
         }
 
-        if suggestion == DuplicateResolution::SkipStorygraph {
+        if rr.suggestion == DuplicateResolution::SkipStorygraph {
             outcome.skip_sg_indices.push(i);
         }
         outcome.resolutions.push(ApiResolution {
@@ -360,20 +555,187 @@ pub fn resolve_with_progress<T: TargetBook>(
             isbn: sg.isbn.clone(),
             title: sg.title.clone(),
             author: sg.author.clone(),
-            kind,
+            kind: rr.kind,
             ambiguous: ambiguous_here,
-            suggestion,
-            evidence,
-            book_id,
-            book_slug,
-            edition_id,
-            shelf_status_id,
-            link: book_id.map(book_link),
+            suggestion: rr.suggestion,
+            evidence: rr.evidence,
+            book_id: rr.book_id,
+            book_slug: rr.book_slug,
+            edition_id: rr.edition_id,
+            shelf_status_id: rr.shelf_status_id,
+            link: rr.book_id.map(book_link),
+            plan: rr.plan,
         });
     }
 
     outcome.api_requests = api.request_count();
     outcome
+}
+
+/// Per-row resolution fields before they are packed into an `ApiResolution`.
+struct RowResolution {
+    kind: ResolutionKind,
+    suggestion: DuplicateResolution,
+    evidence: String,
+    book_id: Option<i64>,
+    book_slug: Option<String>,
+    edition_id: Option<i64>,
+    shelf_status_id: Option<i64>,
+    plan: Vec<PlanAction>,
+}
+
+/// Pick the surviving shelf entry when a Book has several: an entry already on
+/// the target edition wins (lowest id on ties); otherwise the entry with the
+/// most data — has_review, then rating, then most recent update — tie-break
+/// lowest id. The survivor keeps its status; only its edition may be switched.
+fn pick_survivor(ubs: &[&UserBook], target_edition_id: Option<i64>) -> usize {
+    if let Some(t) = target_edition_id {
+        let mut cands: Vec<usize> = (0..ubs.len()).filter(|&i| ubs[i].edition_id == t).collect();
+        if !cands.is_empty() {
+            cands.sort_by_key(|&i| ubs[i].id);
+            return cands[0];
+        }
+    }
+    let mut order: Vec<usize> = (0..ubs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let cmp = |x: &UserBook, y: &UserBook| {
+            x.has_review
+                .cmp(&y.has_review)
+                // Option ordering: None (no rating) sorts below any rating
+                .then(x.rating.partial_cmp(&y.rating).unwrap_or(std::cmp::Ordering::Equal))
+                .then(x.updated_at.cmp(&y.updated_at))
+        };
+        cmp(ubs[b], ubs[a]).then(ubs[a].id.cmp(&ubs[b].id))
+    });
+    order[0]
+}
+
+// ---------------------------------------------------------------------------
+// Write application (opt-in mutations, applied after confirmation)
+// ---------------------------------------------------------------------------
+
+/// One planned write action plus the Storygraph row context (for the audit log).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedAction {
+    pub sg_index: usize,
+    pub title: String,
+    pub isbn: String,
+    pub action: PlanAction,
+}
+
+/// Per-action outcome of `apply_writes`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteResult {
+    pub sg_index: usize,
+    pub title: String,
+    pub isbn: String,
+    pub action: PlanAction,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WriteOutcome {
+    pub results: Vec<WriteResult>,
+    pub warnings: Vec<String>,
+    /// Mutations actually sent (skipped-after-scope-rejection don't count).
+    pub attempted: usize,
+    pub applied: usize,
+    pub failed: usize,
+    /// Planned actions never sent because a 403 disabled writes for the run.
+    pub skipped: usize,
+    /// True when the API rejected the write scope (403 insufficient_scope).
+    pub scope_disabled: bool,
+}
+
+/// Build the planned actions for an outcome. `allow_deletes` gates the
+/// destructive DeleteDuplicate actions (CLI `--dedup`); switches are included
+/// whenever `writes_enabled`.
+pub fn collect_planned_actions(
+    outcome: &ResolveOutcome,
+    writes_enabled: bool,
+    allow_deletes: bool,
+) -> Vec<PlannedAction> {
+    if !writes_enabled {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for r in &outcome.resolutions {
+        for a in &r.plan {
+            if a.is_delete() && !allow_deletes {
+                continue;
+            }
+            out.push(PlannedAction {
+                sg_index: r.sg_index,
+                title: r.title.clone().unwrap_or_default(),
+                isbn: r.isbn.clone(),
+                action: a.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Apply planned writes sequentially (the API rejects concurrent writes).
+/// A 403 naming `write:library` disables all further writes for the run with a
+/// single warning; other per-item failures are recorded and the run continues.
+pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteOutcome {
+    let mut out = WriteOutcome::default();
+    let mut writes_disabled = false;
+    for pa in actions {
+        let result_for = |ok: bool, error: Option<String>| WriteResult {
+            sg_index: pa.sg_index,
+            title: pa.title.clone(),
+            isbn: pa.isbn.clone(),
+            action: pa.action.clone(),
+            ok,
+            error,
+        };
+        if writes_disabled {
+            out.skipped += 1;
+            out.results.push(result_for(
+                false,
+                Some("skipped: writes disabled after the API rejected the write scope".to_string()),
+            ));
+            continue;
+        }
+        let res = match &pa.action {
+            PlanAction::SwitchEdition {
+                user_book_id,
+                to_edition_id,
+                ..
+            } => api.set_user_book_edition(*user_book_id, *to_edition_id),
+            PlanAction::DeleteDuplicate {
+                user_book_id, ..
+            } => api.delete_user_book(*user_book_id),
+        };
+        out.attempted += 1;
+        match res {
+            Ok(()) => {
+                out.applied += 1;
+                out.results.push(result_for(true, None));
+            }
+            Err(e) => {
+                out.failed += 1;
+                if is_missing_scope(&e, WRITE_SCOPE) {
+                    writes_disabled = true;
+                    out.scope_disabled = true;
+                    out.warnings.push(format!(
+                        "Hardcover API token lacks the {} scope — writes disabled for this run ({}); the CSV export is unaffected",
+                        WRITE_SCOPE, e
+                    ));
+                } else {
+                    out.warnings.push(format!(
+                        "write failed ({}): {}",
+                        pa.action.kind_str(),
+                        e
+                    ));
+                }
+                out.results.push(result_for(false, Some(e.to_string())));
+            }
+        }
+    }
+    out
 }
 
 /// Positive verification of a title+author search hit: the hit's ISBN list

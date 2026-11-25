@@ -453,3 +453,49 @@ fn test_handle_key_c_applies_resolutions() {
     assert!(app.fuzzy_matches.is_empty());
     assert!(app.resolutions.is_empty());
 }
+
+// ============================================================================
+// Write-plan key tests (w: writes toggle, e: switch toggle, d: dedup toggle)
+// ============================================================================
+
+#[test]
+fn test_handle_key_e_and_d_toggle_plan_actions_on_review() {
+    use sg_to_gd::resolve::*;
+    let mut app = create_test_app();
+    app.target = Target::Hardcover;
+    app.screen = Screen::DuplicateReview;
+    app.api_resolutions = vec![ApiResolution {
+        sg_index: 0,
+        isbn: "2222222222".to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+        kind: ResolutionKind::ShelfHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::SkipStorygraph,
+        evidence: "shelf hit".to_string(),
+        book_id: Some(42),
+        book_slug: None,
+        edition_id: Some(100),
+        shelf_status_id: Some(3),
+        link: None,
+        plan: vec![
+            PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "t".to_string() },
+            PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
+        ],
+    }];
+    app.current_match_index = 0;
+    // defaults: switch on, delete off
+    handle_key(&mut app, KeyCode::Char('d'));
+    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 1 }) == Some(&true), "d toggles the delete on");
+    handle_key(&mut app, KeyCode::Char('e'));
+    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "e toggles the switch off");
+}
+
+#[test]
+fn test_handle_key_e_d_ignored_outside_review() {
+    let mut app = create_test_app();
+    app.screen = Screen::FileSelection;
+    handle_key(&mut app, KeyCode::Char('e'));
+    handle_key(&mut app, KeyCode::Char('d'));
+    assert!(app.plan_verdicts.is_empty());
+}

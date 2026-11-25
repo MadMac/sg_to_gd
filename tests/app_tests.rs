@@ -587,7 +587,22 @@ fn shelf_hit_resolution(sg_index: usize, isbn: &str) -> ApiResolution {
         edition_id: Some(100),
         shelf_status_id: Some(3),
         link: Some("https://hardcover.app/id/book/42".to_string()),
+        plan: Vec::new(),
     }
+}
+
+fn shelf_hit_resolution_with_plan(sg_index: usize, isbn: &str) -> ApiResolution {
+    let mut r = shelf_hit_resolution(sg_index, isbn);
+    r.plan = vec![
+        PlanAction::SwitchEdition {
+            user_book_id: 7,
+            from_edition_id: 100,
+            to_edition_id: 200,
+            to_label: "Book Two — ISBN-10 2222222222 — Paperback".to_string(),
+        },
+        PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
+    ];
+    r
 }
 
 fn hardcover_app_with_shelf_hit() -> App {
@@ -798,4 +813,120 @@ fn test_process_files_ignored_while_api_pending() {
     app.api_pending = true;
     // No files selected: would error if it actually ran
     assert!(app.process_files().is_ok());
+}
+
+// ============================================================================
+// Edition-switch / dedup write plan: review defaults, toggles, apply-on-continue
+// ============================================================================
+
+/// Fake Hardcover server that records mutation requests and answers them OK.
+fn start_write_fake_hardcover(record: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        let (mut stream, _) = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let req = String::from_utf8_lossy(&common::read_request(&mut stream)).to_string();
+        let body = if req.contains("update_user_books_by_pk") {
+            record.lock().unwrap().push(req.clone());
+            r#"{"data":{"update_user_books_by_pk":{"id":7}}}"#.to_string()
+        } else if req.contains("delete_user_books_by_pk") {
+            record.lock().unwrap().push(req.clone());
+            r#"{"data":{"delete_user_books_by_pk":{"id":8}}}"#.to_string()
+        } else {
+            r#"{"data":{}}"#.to_string()
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        if stream.write_all(resp.as_bytes()).is_err() {
+            break;
+        }
+    });
+    format!("http://{}/v1/graphql", addr)
+}
+
+fn app_with_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.api_resolutions = vec![shelf_hit_resolution_with_plan(1, "2222222222")];
+    app.api_ran = true;
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_write_fake_hardcover(record.clone());
+    app.api_override = Some(("test-token".to_string(), endpoint));
+    (app, record)
+}
+
+#[test]
+fn test_plan_action_defaults_switch_selected_delete_not() {
+    let (app, _rec) = app_with_plan();
+    let r = &app.api_resolutions[0];
+    assert!(app.plan_action_selected(1, 0, &r.plan[0]), "switch pre-selected");
+    assert!(!app.plan_action_selected(1, 1, &r.plan[1]), "delete opt-in (destructive)");
+}
+
+#[test]
+fn test_toggle_plan_actions_by_kind() {
+    let (mut app, _rec) = app_with_plan();
+    app.screen = Screen::DuplicateReview;
+    app.current_match_index = 0; // the shelf-hit item (no fuzzy matches)
+    app.toggle_plan_actions(true);
+    let plan = app.api_resolutions[0].plan.clone();
+    assert!(app.plan_action_selected(1, 1, &plan[1]), "delete toggled on");
+    assert!(app.plan_action_selected(1, 0, &plan[0]), "switch untouched");
+    app.toggle_plan_actions(false);
+    assert!(!app.plan_action_selected(1, 0, &plan[0]), "switch toggled off");
+}
+
+#[test]
+fn test_apply_resolutions_applies_selected_writes_before_export() {
+    let (mut app, rec) = app_with_plan();
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::Results);
+    // switch applied, delete not selected by default -> not attempted
+    let summary = app.write_summary.as_deref().unwrap_or("");
+    assert!(summary.contains("1 applied"), "summary: {}", summary);
+    assert!(summary.contains("1 skipped"), "unselected delete not attempted: {}", summary);
+    let reqs = rec.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "only the switch mutation was sent: {:?}", reqs.len());
+    assert!(reqs[0].contains("update_user_books_by_pk"), "switch mutation sent");
+    assert!(reqs[0].contains("\"edition\": 200"), "targets the Storygraph-ISBN edition 200: {}", reqs[0]);
+    // the switched row stays out of the export
+    assert!(app.export_rows.is_empty(), "shelf-hit row skipped from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_apply_resolutions_delete_only_when_toggled_on() {
+    let (mut app, rec) = app_with_plan();
+    app.plan_verdicts.insert(PlanKey { sg_index: 1, action_idx: 1 }, true); // opt into the dedup delete
+    app.apply_resolutions_and_continue();
+    let summary = app.write_summary.as_deref().unwrap_or("");
+    assert!(summary.contains("2 applied"), "switch + delete applied: {}", summary);
+    let reqs = rec.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs.iter().any(|r| r.contains("delete_user_books_by_pk")), "delete sent after opt-in: {:?}", reqs.iter().map(|r| r.len()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_apply_resolutions_no_writes_when_verdict_keep() {
+    let (mut app, rec) = app_with_plan();
+    app.api_verdicts.insert(0, DuplicateResolution::KeepBoth); // user overrides: export it
+    app.apply_resolutions_and_continue();
+    assert!(rec.lock().unwrap().is_empty(), "kept rows get no shelf writes");
+    assert!(app.write_summary.is_none());
+    assert_eq!(app.export_rows.len(), 1, "row exported when verdict is Keep");
+}
+
+#[test]
+fn test_apply_resolutions_no_writes_without_api_ran() {
+    let (mut app, rec) = app_with_plan();
+    app.api_ran = false; // no API outcome this run -> no writes
+    app.apply_resolutions_and_continue();
+    assert!(rec.lock().unwrap().is_empty());
+    assert!(app.write_summary.is_none());
 }

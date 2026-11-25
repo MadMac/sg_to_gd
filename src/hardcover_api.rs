@@ -1,13 +1,16 @@
-//! Read-only client for the Hardcover GraphQL API (https://docs.hardcover.app/).
+//! Client for the Hardcover GraphQL API (https://docs.hardcover.app/).
 //!
 //! The API is Hasura-style: POST {"query": ..., "variables": ...} to the GraphQL
 //! endpoint with an `Authorization: Bearer <token>` header. The token is a personal
-//! access token from https://hardcover.app/account/api/keys/new — this module only
-//! needs the read scopes `read:me`, `read:library` and `read:catalog`.
+//! access token from https://hardcover.app/account/api/keys/new — the read-only
+//! fallback needs the read scopes `read:me`, `read:library` and `read:catalog`;
+//! the opt-in writes (edition switch, shelf dedup) additionally need `write:library`.
 //!
-//! This client is intentionally read-only: it never issues mutations, so the
-//! `write:*` scopes are not required. All response parsing lives in free functions
-//! (`parse_*`) so it can be tested against fixture JSON without network access.
+//! Reads are always available; writes are opt-in per run and degrade gracefully:
+//! a 403 `insufficient_scope` naming `write:library` disables further write
+//! attempts for the run (see `is_missing_scope`). All response parsing lives in
+//! free functions (`parse_*`) so it can be tested against fixture JSON without
+//! network access.
 
 use serde_json::{Value, json};
 use std::fmt;
@@ -29,6 +32,14 @@ pub const STATUS_IGNORED: i64 = 6;
 
 /// Scopes a token needs for the read-only fallback (surfaced in error hints).
 pub const REQUIRED_SCOPES: &str = "read:me, read:library, read:catalog";
+/// Additional scope that enables the opt-in writes (edition switch / shelf dedup).
+pub const WRITE_SCOPE: &str = "write:library";
+
+/// True when the API rejected a request for lacking the given scope (403
+/// `insufficient_scope` responses name the missing scope in the body/hint).
+pub fn is_missing_scope(e: &ApiError, scope: &str) -> bool {
+    e.status == Some(403) && e.message.contains(scope)
+}
 
 pub const MAX_RETRIES_429: u32 = 4;
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
@@ -171,6 +182,10 @@ pub struct UserBook {
     pub book_title: Option<String>,
     pub edition_isbn_10: String,
     pub edition_isbn_13: String,
+    /// Row data used to pick the dedup survivor (kept when others are deleted).
+    pub has_review: bool,
+    pub rating: Option<f64>,
+    pub updated_at: Option<String>,
 }
 
 impl UserBook {
@@ -253,6 +268,13 @@ pub trait HardcoverApi {
     fn book_details(&self, book_id: i64) -> Result<Option<BookDetails>, ApiError>;
     /// All of the authenticated user's shelf entries, all statuses, paged.
     fn my_user_books(&self) -> Result<Vec<UserBook>, ApiError>;
+    /// Opt-in write: set a shelf entry's edition (`update_user_books_by_pk` with
+    /// `_set: { edition_id }` — touches only that field). Needs `write:library`.
+    fn set_user_book_edition(&self, user_book_id: i64, edition_id: i64) -> Result<(), ApiError>;
+    /// Opt-in write: remove a shelf entry (`delete_user_books_by_pk`, the same
+    /// action the official clients send on "remove from library"; irreversible
+    /// for the row). Needs `write:library`.
+    fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError>;
     /// Number of API requests issued so far (for run summaries).
     fn request_count(&self) -> u64 {
         0
@@ -276,8 +298,9 @@ pub fn load_api_token() -> Result<String, String> {
     Err(format!(
         "No Hardcover API token found. Set {} as an environment variable or in a .env file \
          in the current directory. Required scopes: {} \
-         (create one at https://hardcover.app/account/api/keys/new?scope=read:me+read:library+read:catalog).",
-        TOKEN_ENV_VAR, REQUIRED_SCOPES
+         (create one at https://hardcover.app/account/api/keys/new?scope=read:me+read:library+read:catalog; \
+         add {} to also enable edition-switch/dedup writes).",
+        TOKEN_ENV_VAR, REQUIRED_SCOPES, WRITE_SCOPE
     ))
 }
 
@@ -309,7 +332,7 @@ pub fn parse_env_file(contents: &str) -> Option<String> {
 
 const Q_EDITIONS_BY_ISBN: &str = r#"
 query EditionsByIsbn($isbns: [String!]!) {
-  editions(where: { _or: [{ isbn_13: { _in: $isbns } }, { isbn_10: { _in: $isbns } }] }, limit: 5000) {
+  editions(where: { _or: [{ isbn_13: { _in: $isbns } }, { isbn_10: { _in: $isbns } }] }, limit: 5000, order_by: [{ id: asc }]) {
     id book_id title isbn_10 isbn_13 edition_format state
     book { id slug }
   }
@@ -338,10 +361,26 @@ const Q_MY_USER_BOOKS: &str = r#"
 query MyUserBooks($limit: Int!, $offset: Int!) {
   me {
     user_books(limit: $limit, offset: $offset, order_by: [{ id: asc }]) {
-      id book_id edition_id status_id
+      id book_id edition_id status_id has_review rating updated_at
       book { title slug }
       edition { id isbn_10 isbn_13 }
     }
+  }
+}
+"#;
+
+const M_UPDATE_USER_BOOK_EDITION: &str = r#"
+mutation UpdateUserBookEdition($id: Int!, $edition: Int!) {
+  update_user_books_by_pk(pk_columns: { id: $id }, _set: { edition_id: $edition }) {
+    id
+  }
+}
+"#;
+
+const M_DELETE_USER_BOOK: &str = r#"
+mutation DeleteUserBook($id: Int!) {
+  delete_user_books_by_pk(pk_columns: { id: $id }) {
+    id
   }
 }
 "#;
@@ -549,6 +588,36 @@ impl HardcoverApi for HttpHardcoverApi {
         Ok(all)
     }
 
+    fn set_user_book_edition(&self, user_book_id: i64, edition_id: i64) -> Result<(), ApiError> {
+        // Mutations are issued sequentially by the caller; only edition_id is
+        // set, so status/rating/review/progress on the row are preserved.
+        let data = self.graphql(
+            M_UPDATE_USER_BOOK_EDITION,
+            json!({ "id": user_book_id, "edition": edition_id }),
+        )?;
+        if mutation_returned_row(&data, "update_user_books_by_pk", user_book_id) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                format!("update_user_books_by_pk returned no row for id {}", user_book_id),
+                None,
+            ))
+        }
+    }
+
+    fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError> {
+        let data = self
+            .graphql(M_DELETE_USER_BOOK, json!({ "id": user_book_id }))?;
+        if mutation_returned_row(&data, "delete_user_books_by_pk", user_book_id) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                format!("delete_user_books_by_pk returned no row for id {}", user_book_id),
+                None,
+            ))
+        }
+    }
+
     fn request_count(&self) -> u64 {
         self.requests.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -698,6 +767,9 @@ pub fn parse_user_books(data: &Value) -> Vec<UserBook> {
                         book_title: as_opt_string(u.get("book").and_then(|b| b.get("title"))),
                         edition_isbn_10: as_string(u.get("edition").and_then(|e| e.get("isbn_10"))),
                         edition_isbn_13: as_string(u.get("edition").and_then(|e| e.get("isbn_13"))),
+                        has_review: u.get("has_review").and_then(|v| v.as_bool()).unwrap_or(false),
+                        rating: u.get("rating").and_then(|v| v.as_f64()),
+                        updated_at: as_opt_string(u.get("updated_at")),
                     })
                 })
                 .collect()
@@ -707,4 +779,18 @@ pub fn parse_user_books(data: &Value) -> Vec<UserBook> {
 
 fn truncate(s: &str) -> String {
     s.chars().take(500).collect()
+}
+
+/// Strict check that a `*_by_pk` mutation returned the expected row. A missing
+/// key, a null row, or a mismatched id all count as failure — for irreversible
+/// mutations a malformed success response must not be read as success.
+fn mutation_returned_row(data: &Value, key: &str, expected_id: i64) -> bool {
+    match data.get(key) {
+        Some(row) => row
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .map(|id| id == expected_id)
+            .unwrap_or(false),
+        None => false,
+    }
 }

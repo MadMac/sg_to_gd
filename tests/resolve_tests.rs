@@ -14,6 +14,8 @@ struct FakeApi {
     details: Vec<BookDetails>,
     user_books: Vec<UserBook>,
     fail_editions: bool,
+    /// When set, write mutations fail with this error.
+    fail_writes: Option<ApiError>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -25,6 +27,7 @@ impl FakeApi {
             details: Vec::new(),
             user_books: Vec::new(),
             fail_editions: false,
+            fail_writes: None,
             calls: RefCell::new(Vec::new()),
         }
     }
@@ -72,6 +75,22 @@ impl HardcoverApi for FakeApi {
         Ok(self.user_books.clone())
     }
 
+    fn set_user_book_edition(&self, user_book_id: i64, edition_id: i64) -> Result<(), ApiError> {
+        self.calls.borrow_mut().push(format!("set_user_book_edition({}, {})", user_book_id, edition_id));
+        match &self.fail_writes {
+            Some(e) => Err(ApiError::new(e.message.clone(), e.status)),
+            None => Ok(()),
+        }
+    }
+
+    fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError> {
+        self.calls.borrow_mut().push(format!("delete_user_book({})", user_book_id));
+        match &self.fail_writes {
+            Some(e) => Err(ApiError::new(e.message.clone(), e.status)),
+            None => Ok(()),
+        }
+    }
+
     fn request_count(&self) -> u64 {
         self.calls.borrow().len() as u64
     }
@@ -113,6 +132,20 @@ fn edition(id: i64, book_id: i64, isbn13: &str) -> Edition {
 }
 
 fn user_book(id: i64, book_id: i64, edition_id: i64, status_id: i64, isbn13: &str) -> UserBook {
+    user_book_full(id, book_id, edition_id, status_id, isbn13, false, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn user_book_full(
+    id: i64,
+    book_id: i64,
+    edition_id: i64,
+    status_id: i64,
+    isbn13: &str,
+    has_review: bool,
+    rating: Option<f64>,
+    updated_at: Option<&str>,
+) -> UserBook {
     UserBook {
         id,
         book_id,
@@ -121,6 +154,9 @@ fn user_book(id: i64, book_id: i64, edition_id: i64, status_id: i64, isbn13: &st
         book_title: Some("The Book".to_string()),
         edition_isbn_10: String::new(),
         edition_isbn_13: isbn13.to_string(),
+        has_review,
+        rating,
+        updated_at: updated_at.map(|s| s.to_string()),
     }
 }
 
@@ -351,4 +387,299 @@ fn test_audit_rows_shape() {
     assert_eq!(rows[0].edition_id, "100");
     assert_eq!(rows[0].shelf_status, "Read");
     assert_eq!(rows[0].link, "https://hardcover.app/id/book/42");
+}
+
+// ============================================================================
+// Edition-switch / dedup plan generation (shelf hits)
+// ============================================================================
+
+#[test]
+fn test_shelf_hit_different_edition_plans_switch() {
+    let mut api = FakeApi::new();
+    // catalog edition 200 carries the Storygraph ISBN; the shelf entry uses edition 100
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "1111111111111")];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert_eq!(r.plan.len(), 1);
+    match &r.plan[0] {
+        PlanAction::SwitchEdition { user_book_id, from_edition_id, to_edition_id, to_label } => {
+            assert_eq!(*user_book_id, 7);
+            assert_eq!(*from_edition_id, 100);
+            assert_eq!(*to_edition_id, 200);
+            assert!(to_label.contains("9780306406157"), "label names the target edition ISBN: {}", to_label);
+        }
+        other => panic!("expected SwitchEdition, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_shelf_hit_same_edition_plans_nothing() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(100, 42, "9780306406157")];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "9780306406157")];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    assert_eq!(outcome.resolutions[0].kind, ResolutionKind::ShelfHit);
+    assert!(outcome.resolutions[0].plan.is_empty(), "already on the right edition: no write");
+}
+
+#[test]
+fn test_dedup_survivor_on_target_edition_deletes_rest_without_switch() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    // two shelf entries for book 42; entry 8 is already on the target edition 200
+    api.user_books = vec![
+        user_book(7, 42, 100, STATUS_READ, "1111111111111"),
+        user_book(8, 42, 200, STATUS_READ, "9780306406157"),
+    ];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(
+        r.plan,
+        vec![PlanAction::DeleteDuplicate { user_book_id: 7, edition_id: 100 }],
+        "survivor is the entry already on the target edition; the other is deleted, no switch needed"
+    );
+}
+
+#[test]
+fn test_dedup_survivor_most_data_when_none_on_target() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    // neither entry is on the target edition; entry 8 has the review/rating/recency
+    api.user_books = vec![
+        user_book_full(7, 42, 100, STATUS_READ, "1111111111111", false, None, Some("2020-01-01")),
+        user_book_full(8, 42, 100, STATUS_READ, "1111111111111", true, Some(4.5), Some("2024-01-01")),
+    ];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.plan.len(), 2);
+    assert!(
+        matches!(&r.plan[0], PlanAction::SwitchEdition { user_book_id: 8, from_edition_id: 100, to_edition_id: 200, .. }),
+        "survivor (most data) gets the switch: {:?}", r.plan
+    );
+    assert_eq!(r.plan[1], PlanAction::DeleteDuplicate { user_book_id: 7, edition_id: 100 });
+}
+
+#[test]
+fn test_dedup_survivor_lowest_id_on_full_tie() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    api.user_books = vec![
+        user_book(9, 42, 100, STATUS_READ, "1111111111111"),
+        user_book(7, 42, 100, STATUS_READ, "1111111111111"),
+    ];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert!(matches!(&r.plan[0], PlanAction::SwitchEdition { user_book_id: 7, .. }), "lowest id survives: {:?}", r.plan);
+    assert_eq!(r.plan[1], PlanAction::DeleteDuplicate { user_book_id: 9, edition_id: 100 });
+}
+
+#[test]
+fn test_shelf_hit_without_isbn_edition_keeps_current_edition() {
+    let mut api = FakeApi::new();
+    // resolved via search, but no catalog edition carries the Storygraph ISBN
+    api.search = vec![("9780000000002".to_string(), vec![hit(42, "The Book", &["A. Author"], &["9780000000002"])])];
+    api.details = vec![BookDetails {
+        id: 42,
+        title: "The Book".to_string(),
+        slug: "the-book".to_string(),
+        author_names: vec!["A. Author".to_string()],
+        editions: vec![edition(100, 42, "9781111111111")],
+        default_edition_id: Some(100),
+    }];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "9781111111111")];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780000000002", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert!(r.plan.is_empty(), "no exact-ISBN edition: no switch, no default-edition fallback");
+    assert!(r.evidence.contains("keeping current edition"), "evidence explains: {}", r.evidence);
+}
+
+#[test]
+fn test_catalog_hit_has_no_plan() {
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(100, 42, "9780306406157")];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    assert_eq!(outcome.resolutions[0].kind, ResolutionKind::CatalogHit);
+    assert!(outcome.resolutions[0].plan.is_empty());
+}
+
+// ============================================================================
+// Write application (apply_writes / collect_planned_actions / audit rows)
+// ============================================================================
+
+fn outcome_with_plan() -> ResolveOutcome {
+    ResolveOutcome {
+        resolutions: vec![ApiResolution {
+            sg_index: 0,
+            isbn: "9780306406157".to_string(),
+            title: Some("The Book".to_string()),
+            author: Some("A. Author".to_string()),
+            kind: ResolutionKind::ShelfHit,
+            ambiguous: false,
+            suggestion: DuplicateResolution::SkipStorygraph,
+            evidence: "shelf hit".to_string(),
+            book_id: Some(42),
+            book_slug: Some("the-book".to_string()),
+            edition_id: Some(100),
+            shelf_status_id: Some(3),
+            link: Some("https://hardcover.app/id/book/42".to_string()),
+            plan: vec![
+                PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "The Book — ISBN-13 9780306406157 — Hardcover".to_string() },
+                PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
+            ],
+        }],
+        skip_sg_indices: vec![0],
+        warnings: Vec::new(),
+        api_requests: 3,
+    }
+}
+
+#[test]
+fn test_collect_planned_actions_gating() {
+    let outcome = outcome_with_plan();
+    assert!(collect_planned_actions(&outcome, false, true).is_empty(), "--no-write: nothing");
+    let no_del = collect_planned_actions(&outcome, true, false);
+    assert_eq!(no_del.len(), 1);
+    assert!(matches!(no_del[0].action, PlanAction::SwitchEdition { .. }), "deletes need --dedup");
+    let all = collect_planned_actions(&outcome, true, true);
+    assert_eq!(all.len(), 2);
+}
+
+#[test]
+fn test_apply_writes_success_is_sequential_and_audited() {
+    let api = FakeApi::new();
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true);
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 2);
+    assert_eq!(wo.applied, 2);
+    assert_eq!(wo.failed, 0);
+    assert!(wo.warnings.is_empty());
+    let calls = api.calls();
+    let switch_pos = calls.iter().position(|c| c == "set_user_book_edition(7, 200)").unwrap();
+    let delete_pos = calls.iter().position(|c| c == "delete_user_book(8)").unwrap();
+    assert!(switch_pos < delete_pos, "switch before delete: {:?}", calls);
+
+    let rows = write_audit_rows(&wo);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "change_edition");
+    assert_eq!(rows[0].user_book_id, "7");
+    assert_eq!(rows[0].from_edition_id, "100");
+    assert_eq!(rows[0].to_edition_id, "200");
+    assert_eq!(rows[0].result, "applied");
+    assert_eq!(rows[0].link, "https://hardcover.app/id/edition/200");
+    assert_eq!(rows[1].kind, "delete_duplicate");
+    assert_eq!(rows[1].user_book_id, "8");
+    assert_eq!(rows[1].result, "applied");
+}
+
+#[test]
+fn test_apply_writes_scope_rejection_disables_rest_of_run() {
+    let mut api = FakeApi::new();
+    api.fail_writes = Some(ApiError::new("insufficient_scope (missing scope: write:library)", Some(403)));
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true);
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 1, "after a scope rejection no further writes are attempted");
+    assert_eq!(wo.applied, 0);
+    assert_eq!(wo.failed, 1);
+    assert_eq!(wo.skipped, 1, "the unattempted action counts as skipped, not failed");
+    assert!(wo.scope_disabled);
+    assert_eq!(wo.results.len(), 2);
+    assert!(wo.results[1].error.as_deref().unwrap_or("").contains("disabled"), "second action skipped: {:?}", wo.results[1]);
+    assert!(wo.warnings.iter().any(|w| w.contains("write:library")), "warning names the missing scope: {:?}", wo.warnings);
+    let rows = write_audit_rows(&wo);
+    assert!(rows[0].result.starts_with("failed"), "audit records the failure: {}", rows[0].result);
+}
+
+#[test]
+fn test_apply_writes_other_failure_continues() {
+    let mut api = FakeApi::new();
+    // fail only... FakeApi fails all writes; use a one-action plan to test continuation via two actions with first failing:
+    // emulate per-action failure by failing everything and checking the second is still attempted (only scope 403 disables)
+    api.fail_writes = Some(ApiError::new("HTTP 500: boom", Some(500)));
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true);
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 2, "non-scope failures do not disable the run");
+    assert_eq!(wo.failed, 2);
+    assert!(wo.warnings.iter().all(|w| !w.contains("disabled")));
+}
+
+#[test]
+fn test_dedup_happens_even_without_target_edition() {
+    let mut api = FakeApi::new();
+    // resolved via search, but no catalog edition carries the Storygraph ISBN
+    api.search = vec![("9780000000002".to_string(), vec![hit(42, "The Book", &["A. Author"], &["9780000000002"])])];
+    api.details = vec![BookDetails {
+        id: 42,
+        title: "The Book".to_string(),
+        slug: "the-book".to_string(),
+        author_names: vec!["A. Author".to_string()],
+        editions: vec![edition(100, 42, "9781111111111")],
+        default_edition_id: Some(100),
+    }];
+    // two duplicate shelf entries, neither on a target edition (none exists)
+    api.user_books = vec![
+        user_book_full(7, 42, 100, STATUS_READ, "9781111111111", true, Some(5.0), Some("2026-01-01")),
+        user_book(8, 42, 100, STATUS_WANT_TO_READ, "9781111111111"),
+    ];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780000000002", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert!(r.evidence.contains("keeping current edition"), "{}", r.evidence);
+    // no switch (no target edition), but dedup still collapses to the survivor (id 7: has review+rating)
+    assert_eq!(
+        r.plan,
+        vec![PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 }],
+        "dedup is unconditional; only the switch needs a target edition: {:?}",
+        r.plan
+    );
+}
+
+#[test]
+fn test_batch_lowest_id_wins_when_several_editions_carry_isbn() {
+    let mut api = FakeApi::new();
+    // response order is deliberately descending; lowest id must win
+    api.editions = vec![edition(300, 42, "9780306406157"), edition(200, 42, "9780306406157")];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "1111111111111")];
+    let hc = vec![hc_row("", "1111111111111")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert!(
+        matches!(&r.plan[0], PlanAction::SwitchEdition { to_edition_id: 200, .. }),
+        "lowest-id edition is the switch target: {:?}",
+        r.plan
+    );
+}
+
+#[test]
+fn test_describe_includes_from_link_and_delete_data_loss_note() {
+    let sw = PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "L".to_string() };
+    let d = sw.describe();
+    assert!(d.contains("hardcover.app/id/edition/100"), "from-edition link: {}", d);
+    assert!(d.contains("hardcover.app/id/edition/200"), "to-edition link: {}", d);
+    let del = PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 };
+    let dd = del.describe();
+    assert!(dd.contains("rating/review"), "delete evidence states the data loss: {}", dd);
+    assert!(dd.contains("journal survives"), "{}", dd);
 }

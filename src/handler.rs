@@ -37,6 +37,16 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 app.toggle_api_fallback();
             }
         }
+        KeyCode::Char('e') => {
+            if app.screen == Screen::DuplicateReview {
+                app.toggle_plan_actions(false); // edition switches
+            }
+        }
+        KeyCode::Char('d') => {
+            if app.screen == Screen::DuplicateReview {
+                app.toggle_plan_actions(true); // duplicate deletions (destructive)
+            }
+        }
         KeyCode::Char('?') => {
             // Help overlay could be added here
         }

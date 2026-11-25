@@ -89,7 +89,39 @@ fn test_parse_user_books() {
     assert_eq!(ubs.len(), 1);
     assert_eq!(ubs[0].status_name(), "Read");
     assert!(ubs[0].matches_isbn("0306406152"));
+    assert!(!ubs[0].has_review, "missing fields default safely");
+    assert_eq!(ubs[0].rating, None);
+    assert_eq!(ubs[0].updated_at, None);
     assert_eq!(parse_user_books(&json!({"me": []})), Vec::new());
+}
+
+#[test]
+fn test_parse_user_books_survivor_fields() {
+    let data = json!({
+        "me": [{
+            "user_books": [{
+                "id": 7, "book_id": 42, "edition_id": 100, "status_id": 3,
+                "has_review": true, "rating": 4.5, "updated_at": "2026-11-20T10:00:00Z",
+                "book": { "title": "The Book", "slug": "the-book" },
+                "edition": { "id": 100, "isbn_10": "0306406152", "isbn_13": "9780306406157" }
+            }]
+        }]
+    });
+    let ubs = parse_user_books(&data);
+    assert!(ubs[0].has_review);
+    assert_eq!(ubs[0].rating, Some(4.5));
+    assert_eq!(ubs[0].updated_at.as_deref(), Some("2026-11-20T10:00:00Z"));
+}
+
+#[test]
+fn test_is_missing_scope() {
+    let e403 = ApiError::new("forbidden (missing scope: write:library)", Some(403));
+    assert!(is_missing_scope(&e403, WRITE_SCOPE));
+    assert!(!is_missing_scope(&e403, "read:me"));
+    let e401 = ApiError::new("unauthorized", Some(401));
+    assert!(!is_missing_scope(&e401, WRITE_SCOPE), "401 is not a scope rejection");
+    let e500 = ApiError::new("boom (missing scope: write:library)", Some(500));
+    assert!(!is_missing_scope(&e500, WRITE_SCOPE), "only 403 counts");
 }
 
 #[test]
@@ -301,5 +333,115 @@ fn test_editions_query_chunks_large_batches() {
     let many: Vec<String> = (0..EDITIONS_QUERY_LIMIT as usize + 10).map(|i| format!("isbn{}", i)).collect();
     let _ = api.editions_by_isbns(&many).expect("ok");
     assert_eq!(api.request_count(), 2, "batch must be chunked at the row cap");
+    server.join().unwrap();
+}
+
+// ============================================================================
+// Write mutations against a local fake server (real ureq client, recorded requests)
+// ============================================================================
+
+/// Serve one response per request, recording each request body.
+fn serve_recording(
+    listener: std::net::TcpListener,
+    responses: Vec<(&'static str, String)>,
+    record: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        for (status_line, body) in responses {
+            let (mut stream, _) = match listener.accept() {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let req = common::read_request(&mut stream);
+            record.lock().unwrap().push(String::from_utf8_lossy(&req).to_string());
+            let resp = format!(
+                "{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                status_line,
+                body.len(),
+                body
+            );
+            if stream.write_all(resp.as_bytes()).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+#[test]
+fn test_set_user_book_edition_sends_update_mutation() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_books_by_pk":{"id":7}}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    api.set_user_book_edition(7, 200).expect("mutation ok");
+    server.join().unwrap();
+    let reqs = record.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("update_user_books_by_pk"), "mutation document: {}", reqs[0]);
+    assert!(reqs[0].contains("_set"), "only edition_id is set: {}", reqs[0]);
+    assert!(reqs[0].contains("200"), "variables carry the target edition: {}", reqs[0]);
+    assert!(reqs[0].contains("7"), "variables carry the user_book id: {}", reqs[0]);
+}
+
+#[test]
+fn test_delete_user_book_sends_delete_mutation() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"delete_user_books_by_pk":{"id":8}}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    api.delete_user_book(8).expect("mutation ok");
+    server.join().unwrap();
+    let reqs = record.lock().unwrap().clone();
+    assert!(reqs[0].contains("delete_user_books_by_pk"), "delete mutation document: {}", reqs[0]);
+}
+
+#[test]
+fn test_mutation_403_insufficient_scope_is_detectable() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![(
+            "HTTP/1.1 403 Forbidden",
+            r#"{"errors":[{"message":"insufficient_scope","extensions":{"scope":"write:library"}}]}"#.to_string(),
+        )],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    let err = api.set_user_book_edition(7, 200).expect_err("403 must error");
+    server.join().unwrap();
+    assert_eq!(err.status, Some(403));
+    assert!(is_missing_scope(&err, WRITE_SCOPE), "the missing write scope is named: {}", err);
+}
+
+#[test]
+fn test_mutation_empty_result_is_an_error() {
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_books_by_pk":null}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    let err = api.set_user_book_edition(7, 200).expect_err("null row must error");
+    assert!(err.message.contains("7"), "error names the row: {}", err);
     server.join().unwrap();
 }

@@ -432,7 +432,11 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     if !target_isbn13.is_empty() {
         target_content.push(Line::from(Span::raw(format!("ISBN13:  {}", target_isbn13)).fg(Color::Green)));
     }
-    
+    // Planned write actions for this row (edition switch / dedup), if the API planned any
+    if let Some(r) = app.api_resolution_for_sg(current_match.storygraph_index) {
+        target_content.extend(plan_lines(app, r));
+    }
+
     let target_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(target_color));
@@ -488,6 +492,21 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     .style(Style::new().fg(Color::Gray))
     .alignment(Alignment::Center);
     f.render_widget(decided_text, vertical[4]);
+}
+
+/// One review line per planned write action: `[x]`/`[ ]` selection marker plus
+/// the action description (switches green, destructive deletes red).
+fn plan_lines(app: &App, r: &crate::resolve::ApiResolution) -> Vec<Line<'static>> {
+    r.plan
+        .iter()
+        .enumerate()
+        .map(|(j, a)| {
+            let selected = app.plan_action_selected(r.sg_index, j, a);
+            let mark = if selected { "[x]" } else { "[ ]" };
+            let color = if a.is_delete() { Color::Red } else { Color::Green };
+            Line::from(Span::raw(format!("{} {}", mark, a.describe())).fg(color))
+        })
+        .collect()
 }
 
 /// Render an API shelf-hit review item (a Storygraph row whose ISBN was not in
@@ -554,6 +573,8 @@ fn draw_api_review_item(
     if let Some(link) = &item.link {
         api_content.push(Line::from(Span::raw(format!("Link: {}", link)).fg(Color::Blue)));
     }
+    // Planned write actions: switches pre-selected, deletes opt-in (e/d to toggle)
+    api_content.extend(plan_lines(app, item));
     let api_block = Block::default().borders(Borders::ALL).border_style(Style::new().fg(Color::Green));
     let api_inner = columns[1].inner(Margin::new(1, 1));
     f.render_widget(api_block, columns[1]);
@@ -673,7 +694,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             }
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
-        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | t: API on/off | q: Quit".to_string(),
+        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | e: Switch edition | d: Dedup delete | t: API on/off | q: Quit".to_string(),
         Screen::Error => "Press any key to continue".to_string(),
     };
     
@@ -683,7 +704,12 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         .first()
         .map(|w| format!(" API warning: {} ", truncate_str(w, 120)))
         .unwrap_or_default();
-    let status_span = Span::raw(format!(" {}{} ", status_text, warning))
+    let write_note = app
+        .write_summary
+        .as_ref()
+        .map(|s| format!(" {} ", s))
+        .unwrap_or_default();
+    let status_span = Span::raw(format!(" {}{}{} ", status_text, warning, write_note))
         .fg(if warning.is_empty() { Color::White } else { Color::Yellow })
         .bg(Color::DarkGray);
     

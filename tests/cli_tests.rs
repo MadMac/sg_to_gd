@@ -191,7 +191,7 @@ fn test_cli_unknown_subcommand_shows_usage() {
 // ============================================================================
 
 /// Minimal fake Hardcover GraphQL server: routes by request content.
-fn start_fake_hardcover(responder: fn(&str) -> String) -> String {
+fn start_fake_hardcover<F: Fn(&str) -> String + Send + 'static>(responder: F) -> String {
     use std::io::Write;
     use std::net::TcpListener;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -323,4 +323,216 @@ fn test_cli_audit_log_requires_path() {
     let output = cmd.output().expect("run");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("requires a file path"));
+}
+
+// ============================================================================
+// Edition switch / dedup writes via CLI (fake endpoint, recorded mutations)
+// ============================================================================
+
+/// Status-aware fake Hardcover server (for 403/500 scope tests).
+fn start_fake_hardcover_status<F: Fn(&str) -> (u16, String) + Send + 'static>(responder: F) -> String {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        let (mut stream, _) = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let req = String::from_utf8_lossy(&common::read_request(&mut stream)).to_string();
+        let (status, body) = responder(&req);
+        let status_line = match status {
+            200 => "HTTP/1.1 200 OK",
+            403 => "HTTP/1.1 403 Forbidden",
+            429 => "HTTP/1.1 429 Too Many Requests",
+            _ => "HTTP/1.1 500 Internal Server Error",
+        };
+        let resp = format!(
+            "{}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+            status_line,
+            body.len(),
+            body
+        );
+        if stream.write_all(resp.as_bytes()).is_err() {
+            break;
+        }
+    });
+    format!("http://{}/v1/graphql", addr)
+}
+
+const EDITIONS_SWITCH: &str = r#"{"data":{"editions":[{"id":200,"book_id":42,"title":"Book Two","isbn_10":"0987654321","isbn_13":"","edition_format":"Paperback","state":"linked","book":{"id":42,"slug":"book-two"}}]}}"#;
+const USER_BOOKS_ONE: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
+const USER_BOOKS_TWO: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}},{"id":8,"book_id":42,"edition_id":100,"status_id":1,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
+const BOOKS_DETAILS: &str = r#"{"data":{"books":[{"id":42,"title":"Book Two","slug":"book-two","cached_default_edition_id":200,"contributions":[],"editions":[{"id":200,"book_id":42,"title":"Book Two","isbn_10":"0987654321","isbn_13":"","edition_format":"Paperback","state":"linked"}]}]}}"#;
+const MUTATION_OK: &str = r#"{"data":{"update_user_books_by_pk":{"id":7},"delete_user_books_by_pk":{"id":8}}}"#;
+
+type Recorder = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// One router for all write tests: records mutations, serves the switch fixtures.
+fn make_write_router(record: Recorder, user_books: &'static str) -> impl Fn(&str) -> String + Send + 'static {
+    move |req: &str| {
+        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+            record.lock().unwrap().push(req.to_string());
+            return MUTATION_OK.to_string();
+        }
+        if req.contains("editions(") {
+            EDITIONS_SWITCH.to_string()
+        } else if req.contains("user_books") {
+            user_books.to_string()
+        } else if req.contains("books(") {
+            BOOKS_DETAILS.to_string()
+        } else if req.contains("search(") {
+            r#"{"data":{"search":{"results":[]}}}"#.to_string()
+        } else {
+            r#"{"data":{}}"#.to_string()
+        }
+    }
+}
+
+fn run_hardcover_with_router(
+    temp_dir: &std::path::Path,
+    hc_file: &std::path::Path,
+    sg_file: &std::path::Path,
+    endpoint: &str,
+    extra_args: &[&str],
+) -> std::process::Output {
+    let mut cmd = get_binary();
+    cmd.arg("hardcover")
+        .arg(hc_file)
+        .arg(sg_file)
+        .args(extra_args)
+        .env("HARDCOVER_API_TOKEN", "test-token")
+        .env("HARDCOVER_API_ENDPOINT", endpoint)
+        .current_dir(temp_dir);
+    cmd.output().expect("run")
+}
+
+#[test]
+fn test_cli_hardcover_edition_switch_applied_and_audited() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_ONE));
+    let audit = temp_dir.path().join("audit.csv");
+
+    let output = run_hardcover_with_router(
+        temp_dir.path(),
+        &hc_file,
+        &sg_file,
+        &endpoint,
+        &["--audit-log", audit.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("API writes: 1 applied, 0 failed"), "stdout: {}", stdout);
+
+    // the switch mutation was sent, targeting edition 200 (the Storygraph-ISBN edition)
+    let reqs = record.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1, "one mutation: {:?}", reqs.len());
+    assert!(reqs[0].contains("update_user_books_by_pk"));
+    assert!(reqs[0].contains("200"), "variables carry target edition: {}", reqs[0]);
+
+    // the switched row stays out of the export
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(!contents.contains("Book Two"), "switched row excluded: {}", contents);
+
+    // audit log has the write row
+    let audit_contents = fs::read_to_string(&audit).unwrap();
+    assert!(audit_contents.contains("change_edition"), "audit: {}", audit_contents);
+    assert!(audit_contents.contains("applied"), "audit: {}", audit_contents);
+    assert!(audit_contents.contains("hardcover.app/id/edition/200"), "audit: {}", audit_contents);
+}
+
+#[test]
+fn test_cli_hardcover_no_write_sends_no_mutations() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_ONE));
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &["--no-write"]);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("API writes"), "stdout: {}", stdout);
+    assert!(record.lock().unwrap().is_empty(), "no mutations with --no-write");
+    // reads still happened: shelf hit still excluded from the export
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(!contents.contains("Book Two"), "shelf-hit skip still applies (read-only): {}", contents);
+}
+
+#[test]
+fn test_cli_hardcover_dedup_requires_flag() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = start_fake_hardcover(make_write_router(record.clone(), USER_BOOKS_TWO));
+
+    // without --dedup: only the switch is applied, the delete is not attempted
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &[]);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("API writes: 1 applied, 0 failed, 1 not attempted (deletes require --dedup)"), "stdout: {}", stdout);
+    {
+        let reqs = record.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1, "no delete without --dedup");
+        assert!(reqs[0].contains("update_user_books_by_pk"));
+    }
+
+    // with --dedup: switch + delete both applied
+    record.lock().unwrap().clear();
+    // remove the export from the previous run so it can be written again
+    if let Some(f) = find_output_file(temp_dir.path(), "export_hardcover_") {
+        fs::remove_file(f).unwrap();
+    }
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &["--dedup"]);
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("API writes: 2 applied, 0 failed"), "stdout: {}", stdout);
+    let reqs = record.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs.iter().any(|r| r.contains("delete_user_books_by_pk")), "delete sent with --dedup");
+}
+
+#[test]
+fn test_cli_hardcover_readonly_token_warns_but_exits_zero_and_exports() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = make_write_router(record.clone(), USER_BOOKS_ONE);
+    let endpoint = start_fake_hardcover_status(move |req: &str| {
+        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+            return (
+                403,
+                r#"{"errors":[{"message":"insufficient_scope","extensions":{"scope":"write:library"}}]}"#.to_string(),
+            );
+        }
+        (200, base(req))
+    });
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &[]);
+    // read-only token: the run "keeps working" — warning only, export written, exit 0
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("write:library"), "stderr names the missing scope: {}", stderr);
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written despite scope rejection");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(!contents.contains("Book Two"), "shelf hit still excluded (read-only): {}", contents);
+}
+
+#[test]
+fn test_cli_hardcover_all_writes_fail_exits_nonzero_but_exports() {
+    let (temp_dir, sg_file, hc_file, _gd) = setup_files();
+    let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let base = make_write_router(record.clone(), USER_BOOKS_ONE);
+    let endpoint = start_fake_hardcover_status(move |req: &str| {
+        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+            return (500, r#"{"errors":[{"message":"boom"}]}"#.to_string());
+        }
+        (200, base(req))
+    });
+    let output = run_hardcover_with_router(temp_dir.path(), &hc_file, &sg_file, &endpoint, &[]);
+    assert!(!output.status.success(), "all writes failed for real -> non-zero exit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("All requested API writes failed"), "stderr: {}", stderr);
+    // the CSV export is still written (shelf hit excluded)
+    let export = find_output_file(temp_dir.path(), "export_hardcover_").expect("export written despite write failure");
+    let contents = fs::read_to_string(export).unwrap();
+    assert!(!contents.contains("Book Two"));
 }
