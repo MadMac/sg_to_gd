@@ -168,13 +168,123 @@ impl ExportRow {
     }
 }
 
+/// Strip spreadsheet formatting (`="..."`, spaces) from a raw CSV value.
+fn strip_spreadsheet_formatting(s: &str) -> String {
+    s.replace("=", "").replace('"', "").replace(" ", "")
+}
+
 pub fn clean_isbn_from_str<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: Deserializer<'de>,
 {
     let s: String = Deserialize::deserialize(deserializer)?;
-    let s_cleaned = s.replace("=", "").replace('"', "").replace(" ", "");
-    Ok(s_cleaned)
+    Ok(strip_spreadsheet_formatting(&s))
+}
+
+/// Normalize an ISBN-ish string the same way CSV values are cleaned, plus
+/// hyphen removal; a lowercase trailing x in a 10-char value becomes 'X'.
+fn normalize_isbn(s: &str) -> String {
+    let stripped: String = strip_spreadsheet_formatting(s)
+        .replace('-', "")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if stripped.len() == 10 && stripped.ends_with('x') {
+        format!("{}X", &stripped[..9])
+    } else {
+        stripped
+    }
+}
+
+/// True if `isbn` (in either ISBN-10/13 form) equals the given isbn_10 or
+/// isbn_13 value.
+pub fn isbn_pair_matches(isbn_10: &str, isbn_13: &str, isbn: &str) -> bool {
+    if isbn.is_empty() {
+        return false;
+    }
+    isbn_variants(isbn)
+        .iter()
+        .any(|v| isbn_10 == v || isbn_13 == v)
+}
+
+fn isbn10_check_digit(first9: &str) -> Option<char> {
+    if first9.len() != 9 || !first9.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let sum: u32 = first9
+        .chars()
+        .enumerate()
+        .map(|(i, c)| (10 - i as u32) * c.to_digit(10).unwrap())
+        .sum();
+    let check = (11 - (sum % 11)) % 11;
+    Some(if check == 10 { 'X' } else { char::from_digit(check, 10)? })
+}
+
+fn isbn13_check_digit(first12: &str) -> Option<char> {
+    if first12.len() != 12 || !first12.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let sum: u32 = first12
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if i % 2 == 0 { 1 } else { 3 } * c.to_digit(10).unwrap())
+        .sum();
+    let check = (10 - (sum % 10)) % 10;
+    char::from_digit(check, 10)
+}
+
+/// Convert a valid ISBN-10 to its ISBN-13 equivalent (978 prefix).
+pub fn isbn10_to_13(isbn10: &str) -> Option<String> {
+    let n = normalize_isbn(isbn10);
+    if n.len() != 10 {
+        return None;
+    }
+    let first9 = &n[..9];
+    if isbn10_check_digit(first9) != Some(n.chars().nth(9).unwrap()) {
+        return None;
+    }
+    let first12 = format!("978{}", first9);
+    let check = isbn13_check_digit(&first12)?;
+    Some(format!("{}{}", first12, check))
+}
+
+/// Convert a valid 978-prefixed ISBN-13 to its ISBN-10 equivalent.
+pub fn isbn13_to_10(isbn13: &str) -> Option<String> {
+    let n = normalize_isbn(isbn13);
+    if n.len() != 13 || !n.starts_with("978") {
+        return None;
+    }
+    let first12 = &n[..12];
+    if isbn13_check_digit(first12) != Some(n.chars().nth(12).unwrap()) {
+        return None;
+    }
+    let first9 = &n[3..12];
+    let check = isbn10_check_digit(first9)?;
+    Some(format!("{}{}", first9, check))
+}
+
+/// All ISBN forms of the given value: the normalized input plus its
+/// converted ISBN-10/ISBN-13 counterpart when one exists. Used to match
+/// across ISBN format differences without extra API calls.
+pub fn isbn_variants(isbn: &str) -> Vec<String> {
+    let n = normalize_isbn(isbn);
+    if n.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![n.clone()];
+    let converted = if n.len() == 10 {
+        isbn10_to_13(&n)
+    } else if n.len() == 13 {
+        isbn13_to_10(&n)
+    } else {
+        None
+    };
+    if let Some(c) = converted
+        && !variants.contains(&c)
+    {
+        variants.push(c);
+    }
+    variants
 }
 
 pub fn get_goodreads_rows(contents: &str) -> Vec<GoodreadsRow> {

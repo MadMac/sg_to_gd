@@ -760,3 +760,69 @@ fn test_validate_hardcover_full_export_headers() {
                     Book,Author,,Want to Read,Public,1,2,1234567890,9781234567890,\n";
     assert!(validate_file(Target::Hardcover, contents).is_ok());
 }
+
+// ============================================================================
+// ISBN-10 <-> ISBN-13 Conversion Tests
+// ============================================================================
+
+#[test]
+fn test_isbn13_to_10_known_value() {
+    // 9780306406157 -> 0306406152 (standard worked example)
+    assert_eq!(isbn13_to_10("9780306406157"), Some("0306406152".to_string()));
+}
+
+#[test]
+fn test_isbn10_to_13_known_value() {
+    assert_eq!(isbn10_to_13("0306406152"), Some("9780306406157".to_string()));
+}
+
+#[test]
+fn test_isbn10_with_x_check_digit() {
+    // 080442957X -> 9780804429573
+    assert_eq!(isbn10_to_13("080442957X"), Some("9780804429573".to_string()));
+    // and back
+    assert_eq!(isbn13_to_10("9780804429573"), Some("080442957X".to_string()));
+}
+
+#[test]
+fn test_isbn13_not_978_has_no_isbn10() {
+    // 979-prefixed ISBN-13 has no ISBN-10 equivalent
+    assert_eq!(isbn13_to_10("9791234567890"), None);
+}
+
+#[test]
+fn test_isbn10_invalid_check_digit_rejected() {
+    assert_eq!(isbn10_to_13("0306406159"), None);
+}
+
+#[test]
+fn test_isbn13_invalid_check_digit_rejected() {
+    assert_eq!(isbn13_to_10("9780306406158"), None);
+}
+
+#[test]
+fn test_isbn_variants_returns_both_forms() {
+    let v = isbn_variants("9780306406157");
+    assert!(v.contains(&"9780306406157".to_string()));
+    assert!(v.contains(&"0306406152".to_string()));
+    assert_eq!(v.len(), 2);
+}
+
+#[test]
+fn test_isbn_variants_from_isbn10() {
+    let v = isbn_variants("0306406152");
+    assert!(v.contains(&"0306406152".to_string()));
+    assert!(v.contains(&"9780306406157".to_string()));
+}
+
+#[test]
+fn test_isbn_variants_non_isbn_passthrough() {
+    assert_eq!(isbn_variants("not-an-isbn"), vec!["notanisbn".to_string()]);
+    assert_eq!(isbn_variants(""), Vec::<String>::new());
+}
+
+#[test]
+fn test_isbn_variants_strips_formatting() {
+    let v = isbn_variants("=\"9780306406157\"");
+    assert!(v.contains(&"9780306406157".to_string()));
+}

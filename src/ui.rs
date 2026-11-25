@@ -350,8 +350,15 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
     
-    let total_matches = app.fuzzy_matches.len();
+    let total_matches = app.review_total();
     let current_idx = app.current_match_index;
+    let fuzzy_len = app.fuzzy_matches.len();
+
+    // API shelf-hit review items come after the fuzzy matches
+    if current_idx >= fuzzy_len {
+        draw_api_review_item(f, app, area, current_idx, fuzzy_len, total_matches);
+        return;
+    }
     
     if total_matches == 0 {
         let no_matches = Paragraph::new("No fuzzy matches found")
@@ -443,11 +450,21 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     .alignment(Alignment::Center);
     f.render_widget(similarity_text, vertical[0]);
     
-    let meaning_text = Paragraph::new(
-        "Keep = export the Storygraph book anyway | Skip = leave it out of the export"
-    )
-    .style(Style::new().fg(Color::Gray))
-    .alignment(Alignment::Center);
+    // When the API resolved this Storygraph row, show its evidence + suggestion
+    let meaning_text = match app.api_resolution_for_sg(current_match.storygraph_index) {
+        Some(r) => Paragraph::new(format!(
+            "API: {} — suggest {}",
+            r.evidence,
+            if r.suggestion == DuplicateResolution::SkipStorygraph { "Skip" } else { "Keep" }
+        ))
+        .style(Style::new().fg(Color::Green))
+        .alignment(Alignment::Center),
+        None => Paragraph::new(
+            "Keep = export the Storygraph book anyway | Skip = leave it out of the export"
+        )
+        .style(Style::new().fg(Color::Gray))
+        .alignment(Alignment::Center),
+    };
     f.render_widget(meaning_text, vertical[1]);
     
     let progress_text = Paragraph::new(format!(
@@ -460,13 +477,120 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     .alignment(Alignment::Center);
     f.render_widget(progress_text, vertical[3]);
     
+    let kept = app.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count()
+        + app.api_verdicts.values().filter(|r| **r == DuplicateResolution::KeepBoth).count();
+    let skipped = app.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count()
+        + app.api_verdicts.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count();
     let decided_text = Paragraph::new(format!(
         "Decided: {} kept, {} skipped",
-        app.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count(),
-        app.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count(),
+        kept, skipped,
     ))
     .style(Style::new().fg(Color::Gray))
     .alignment(Alignment::Center);
+    f.render_widget(decided_text, vertical[4]);
+}
+
+/// Render an API shelf-hit review item (a Storygraph row whose ISBN was not in
+/// the Hardcover CSV but was resolved via the read-only API).
+fn draw_api_review_item(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    current_idx: usize,
+    fuzzy_len: usize,
+    total_matches: usize,
+) {
+    let block = Block::default()
+        .title(" Review API Resolution ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Green));
+
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(0)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(10),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let item = &app.shelf_hit_items()[current_idx - fuzzy_len];
+    let sg_row = &app.storygraph_rows[item.sg_index];
+    let verdict = app
+        .api_verdicts
+        .get(&(current_idx - fuzzy_len))
+        .copied()
+        .unwrap_or(item.suggestion);
+
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .margin(0)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(vertical[2]);
+
+    let mut sg_content = Vec::new();
+    sg_content.push(Line::from(Span::raw("Storygraph Book").fg(Color::Cyan).bold()));
+    sg_content.push(Line::from(Span::raw("")));
+    sg_content.push(Line::from(Span::raw(format!("Title:   {}", sg_row.title.as_deref().unwrap_or("Unknown Title"))).fg(Color::White)));
+    sg_content.push(Line::from(Span::raw(format!("Author:  {}", sg_row.author.as_deref().unwrap_or("Unknown Author"))).fg(Color::Yellow)));
+    sg_content.push(Line::from(Span::raw(format!("ISBN:    {}", sg_row.isbn)).fg(Color::Green)));
+    let sg_block = Block::default().borders(Borders::ALL).border_style(Style::new().fg(Color::Cyan));
+    let sg_inner = columns[0].inner(Margin::new(1, 1));
+    f.render_widget(sg_block, columns[0]);
+    f.render_widget(Paragraph::new(sg_content), sg_inner);
+
+    let mut api_content = Vec::new();
+    api_content.push(Line::from(Span::raw("Hardcover API resolution").fg(Color::Green).bold()));
+    api_content.push(Line::from(Span::raw("")));
+    api_content.push(Line::from(Span::raw("ISBN not found in your Hardcover CSV export").fg(Color::Gray)));
+    api_content.push(Line::from(Span::raw("")));
+    api_content.push(Line::from(Span::raw(format!("Evidence: {}", item.evidence)).fg(Color::White)));
+    if let Some(link) = &item.link {
+        api_content.push(Line::from(Span::raw(format!("Link: {}", link)).fg(Color::Blue)));
+    }
+    let api_block = Block::default().borders(Borders::ALL).border_style(Style::new().fg(Color::Green));
+    let api_inner = columns[1].inner(Margin::new(1, 1));
+    f.render_widget(api_block, columns[1]);
+    f.render_widget(Paragraph::new(api_content).wrap(Wrap { trim: false }), api_inner);
+
+    let header = Paragraph::new(format!(
+        "API shelf hit — suggest {} (pre-selected; y/n to override)",
+        if verdict == DuplicateResolution::SkipStorygraph { "Skip" } else { "Keep" }
+    ))
+    .style(Style::new().fg(Color::Green).bold())
+    .alignment(Alignment::Center);
+    f.render_widget(header, vertical[0]);
+
+    let meaning_text = Paragraph::new(
+        "Keep = export the Storygraph book anyway | Skip = leave it out of the export"
+    )
+    .style(Style::new().fg(Color::Gray))
+    .alignment(Alignment::Center);
+    f.render_widget(meaning_text, vertical[1]);
+
+    let progress_text = Paragraph::new(format!(
+        "Match {} of {} | {:>2}%",
+        current_idx + 1,
+        total_matches,
+        ((current_idx + 1) as f32 / total_matches as f32 * 100.0) as usize
+    ))
+    .style(Style::new().fg(Color::Gray))
+    .alignment(Alignment::Center);
+    f.render_widget(progress_text, vertical[3]);
+
+    let kept = app.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count()
+        + app.api_verdicts.values().filter(|r| **r == DuplicateResolution::KeepBoth).count();
+    let skipped = app.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count()
+        + app.api_verdicts.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count();
+    let decided_text = Paragraph::new(format!("Decided: {} kept, {} skipped", kept, skipped))
+        .style(Style::new().fg(Color::Gray))
+        .alignment(Alignment::Center);
     f.render_widget(decided_text, vertical[4]);
 }
 
@@ -526,15 +650,26 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
                 },
                 ActiveSelection::StorygraphFile => "Storygraph",
             };
-            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit", active_text)
+            let api_hint = if app.target == Target::Hardcover {
+                format!(" | t: API fallback {}", if app.api_enabled { "on" } else { "off" })
+            } else {
+                String::new()
+            };
+            format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit{}", active_text, api_hint)
         }
         Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
-        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | q: Quit".to_string(),
+        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | t: API on/off | q: Quit".to_string(),
         Screen::Error => "Press any key to continue".to_string(),
     };
     
-    let status_span = Span::raw(format!(" {} ", status_text))
-        .fg(Color::White)
+    // Surface API fallback warnings (e.g. missing token/scope, rate limited)
+    let warning = app
+        .api_warnings
+        .first()
+        .map(|w| format!(" API warning: {} ", truncate_str(w, 120)))
+        .unwrap_or_default();
+    let status_span = Span::raw(format!(" {}{} ", status_text, warning))
+        .fg(if warning.is_empty() { Color::White } else { Color::Yellow })
         .bg(Color::DarkGray);
     
     let help_span = Span::raw(format!("  {} ", key_hints))
@@ -544,4 +679,8 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let paragraph = Paragraph::new(line);
     
     f.render_widget(paragraph, area);
+}
+
+fn truncate_str(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }

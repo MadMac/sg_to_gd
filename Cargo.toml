@@ -10,6 +10,8 @@ chrono = "0.4"
 ratatui = "0.30.1"
 crossterm = "0.29.0"
 fuzzy-matcher = "0.3"
+ureq = { version = "3.5.2", features = ["json"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.8"

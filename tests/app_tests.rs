@@ -1,4 +1,5 @@
 use sg_to_gd::app::*;
+use sg_to_gd::resolve::*;
 use sg_to_gd::utils::*;
 use std::fs;
 
@@ -563,4 +564,116 @@ fn test_app_get_selected_storygraph_file() {
     
     app.storygraph_file = Some("test.csv".to_string());
     assert_eq!(app.get_selected_storygraph_file(), Some("test.csv"));
+}
+
+// ============================================================================
+// API fallback (read-only Hardcover API) review-flow tests
+// ============================================================================
+
+fn shelf_hit_resolution(sg_index: usize, isbn: &str) -> ApiResolution {
+    ApiResolution {
+        sg_index,
+        isbn: isbn.to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+        kind: ResolutionKind::ShelfHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::SkipStorygraph,
+        evidence: "already on your Hardcover shelf (Read), edition 100 — https://hardcover.app/id/edition/100".to_string(),
+        book_id: Some(42),
+        book_slug: Some("book-two".to_string()),
+        edition_id: Some(100),
+        shelf_status_id: Some(3),
+        link: Some("https://hardcover.app/id/book/42".to_string()),
+    }
+}
+
+fn hardcover_app_with_shelf_hit() -> App {
+    let mut app = App::new();
+    app.target = Target::Hardcover;
+    app.hardcover_rows = vec![HardcoverRow {
+        title: Some("Book One".to_string()),
+        author: Some("Author One".to_string()),
+        isbn: "1111111111".to_string(),
+        isbn13: String::new(),
+    }];
+    app.storygraph_rows = vec![
+        StorygraphRow {
+            isbn: "1111111111".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book One".to_string()),
+            author: Some("Author One".to_string()),
+        },
+        StorygraphRow {
+            isbn: "2222222222".to_string(),
+            read_status: "to-read".to_string(),
+            title: Some("Book Two".to_string()),
+            author: Some("Author Two".to_string()),
+        },
+    ];
+    app.storygraph_raw_indices = vec![0, 1];
+    app.api_resolutions = vec![shelf_hit_resolution(1, "2222222222")];
+    app.api_verdicts.insert(0, DuplicateResolution::SkipStorygraph);
+    app
+}
+
+#[test]
+fn test_toggle_api_fallback() {
+    let mut app = App::new();
+    assert!(app.api_enabled);
+    app.toggle_api_fallback();
+    assert!(!app.api_enabled);
+    app.toggle_api_fallback();
+    assert!(app.api_enabled);
+}
+
+#[test]
+fn test_review_total_includes_api_shelf_hits() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    assert_eq!(app.review_total(), 2);
+    app.api_resolutions.clear();
+    assert_eq!(app.review_total(), 1);
+}
+
+#[test]
+fn test_set_resolution_at_routes_api_items() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    app.set_resolution_at(0, DuplicateResolution::KeepBoth);
+    app.set_resolution_at(1, DuplicateResolution::KeepBoth); // API item index
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    assert_eq!(app.api_verdicts.get(&0), Some(&DuplicateResolution::KeepBoth));
+}
+
+#[test]
+fn test_api_shelf_hit_skip_excluded_from_export() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::Results);
+    // Book One: in CSV by ISBN. Book Two: API shelf hit, pre-set Skip. Export empty.
+    assert!(app.export_rows.is_empty(), "both rows excluded: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_api_shelf_hit_overridden_to_keep_is_exported() {
+    let mut app = hardcover_app_with_shelf_hit();
+    // User overrides the API suggestion for the shelf-hit item (virtual index 0)
+    app.api_verdicts.insert(0, DuplicateResolution::KeepBoth);
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.export_rows.len(), 1);
+    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+}
+
+#[test]
+fn test_navigation_spans_api_items() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    assert_eq!(app.current_match_index, 0);
+    app.next_match();
+    assert_eq!(app.current_match_index, 1, "moves into the API item");
+    app.next_match();
+    assert_eq!(app.current_match_index, 1, "clamped at review_total");
+    app.previous_match();
+    assert_eq!(app.current_match_index, 0);
 }

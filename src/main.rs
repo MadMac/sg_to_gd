@@ -11,21 +11,90 @@ use utils::Target;
 
 mod app;
 mod handler;
+mod hardcover_api;
+mod resolve;
 mod ui;
 mod utils;
 
-fn cli_mode(target: Target, target_file: &str, storygraph_file: &str) -> Result<(), Box<dyn std::error::Error>> {
+struct CliOptions {
+    target: Target,
+    target_file: String,
+    storygraph_file: String,
+    /// --no-api: force pure CSV matching even when a token is present
+    no_api: bool,
+    /// --audit-log <path>: write API resolution log
+    audit_log: Option<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<CliOptions, String> {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut no_api = false;
+    let mut audit_log: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--no-api" => no_api = true,
+            "--audit-log" => {
+                i += 1;
+                audit_log = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--audit-log requires a file path".to_string())?
+                        .clone(),
+                );
+            }
+            _ if arg.starts_with("--audit-log=") => {
+                audit_log = Some(arg.trim_start_matches("--audit-log=").to_string());
+            }
+            _ if arg.starts_with('-') => return Err(format!("unknown flag: {}", arg)),
+            _ => positional.push(arg),
+        }
+        i += 1;
+    }
+
+    let (target, files): (Target, &[&str]) = match positional.len() {
+        2 => {
+            // Backward compatible: two bare file paths default to Goodreads mode.
+            if matches!(positional[0], "goodreads" | "hardcover") {
+                return Err("subcommand needs two file arguments".to_string());
+            }
+            (Target::Goodreads, &positional[..])
+        }
+        3 if matches!(positional[0], "goodreads" | "hardcover") => {
+            let t = if positional[0] == "hardcover" {
+                Target::Hardcover
+            } else {
+                Target::Goodreads
+            };
+            (t, &positional[1..])
+        }
+        _ => {
+            return Err("usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--audit-log <path>]".to_string());
+        }
+    };
+
+    Ok(CliOptions {
+        target,
+        target_file: files[0].to_string(),
+        storygraph_file: files[1].to_string(),
+        no_api,
+        audit_log,
+    })
+}
+
+fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     use std::fs;
     use utils::{get_goodreads_rows, get_hardcover_rows, get_storygraph_rows, get_storygraph_rows_with_indices,
-               find_missing_books, find_hardcover_missing_books, save_export, save_hardcover_export,
+               find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, save_export, save_hardcover_export,
                generate_output_filename_with_mode, selected_source_indices, StorygraphCsv};
-    
-    let target_contents = fs::read_to_string(target_file)?;
-    let storygraph_contents = fs::read_to_string(storygraph_file)?;
-    
-    let output_filename = generate_output_filename_with_mode(target);
-    
-    match target {
+    use resolve::{resolve, save_audit_log, ResolutionKind};
+
+    let target_contents = fs::read_to_string(&opts.target_file)?;
+    let storygraph_contents = fs::read_to_string(&opts.storygraph_file)?;
+
+    let output_filename = generate_output_filename_with_mode(opts.target);
+
+    match opts.target {
         Target::Goodreads => {
             let cleaned_target_rows = get_goodreads_rows(&target_contents);
             let cleaned_storygraph_rows = get_storygraph_rows(&storygraph_contents);
@@ -37,13 +106,64 @@ fn cli_mode(target: Target, target_file: &str, storygraph_file: &str) -> Result<
             let cleaned_target_rows = get_hardcover_rows(&target_contents);
             let indexed_storygraph_rows = get_storygraph_rows_with_indices(&storygraph_contents);
             let storygraph_csv = StorygraphCsv::from_string(&storygraph_contents)?;
-            let export_rows = find_hardcover_missing_books(cleaned_target_rows, indexed_storygraph_rows);
+            let sg_rows: Vec<utils::StorygraphRow> =
+                indexed_storygraph_rows.iter().map(|(_, r)| r.clone()).collect();
+
+            // API fallback (read-only): resolve ISBN misses against the Hardcover
+            // API when a token is present and --no-api was not passed.
+            let mut skip_cleaned_indices: Vec<usize> = Vec::new();
+            if !opts.no_api {
+                match hardcover_api::load_api_token() {
+                    Ok(token) => {
+                        let api = hardcover_api::HttpHardcoverApi::new(token);
+                        // Early token/scope probe: one cheap request, so a bad token
+                        // is reported before any real work (a 403 names the missing scope).
+                        let probe = api.graphql("query TokenCheck { me { id } }", serde_json::json!({}));
+                        if let Err(e) = probe {
+                            eprintln!("Warning: Hardcover API unavailable ({}); using CSV-only results.", e);
+                        } else {
+                            let fuzzy = find_fuzzy_matches(&cleaned_target_rows, &sg_rows, 200);
+                            let outcome = resolve(&api, &cleaned_target_rows, &sg_rows, &fuzzy);
+                            for w in &outcome.warnings {
+                                eprintln!("Warning: {}", w);
+                            }
+                            if !outcome.resolutions.is_empty() {
+                                let shelf = outcome.skip_sg_indices.len();
+                                let catalog = outcome.resolutions.iter()
+                                    .filter(|r| r.kind == ResolutionKind::CatalogHit).count();
+                                let unresolved = outcome.resolutions.iter()
+                                    .filter(|r| r.kind == ResolutionKind::Unresolved).count();
+                                println!(
+                                    "API fallback: {} ISBN(s) not in the CSV checked via Hardcover API ({} requests): {} already on your shelf (excluded), {} catalog-only, {} unresolved",
+                                    outcome.resolutions.len(), outcome.api_requests, shelf, catalog, unresolved
+                                );
+                                if let Some(path) = &opts.audit_log {
+                                    save_audit_log(&outcome, path)?;
+                                    println!("Audit log written to {}", path);
+                                }
+                            }
+                            skip_cleaned_indices = outcome.skip_sg_indices;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Note: {} — using CSV-only results.", e);
+                    }
+                }
+            }
+
+            let filtered: Vec<(usize, utils::StorygraphRow)> = indexed_storygraph_rows
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| !skip_cleaned_indices.contains(i))
+                .map(|(_, (idx, row))| (idx, row))
+                .collect();
+            let export_rows = find_hardcover_missing_books(cleaned_target_rows, filtered);
             let source_indices = selected_source_indices(&export_rows);
             save_hardcover_export(&storygraph_csv, &source_indices, &output_filename)?;
             println!("Exported {} books to {}", export_rows.len(), output_filename);
         }
     }
-    
+
     Ok(())
 }
 
@@ -75,30 +195,28 @@ fn tui_mode() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_usage() -> ! {
-    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file>");
+    eprintln!("Usage: sg_to_gd [goodreads|hardcover] <target_file> <storygraph_file> [--no-api] [--audit-log <path>]");
     eprintln!("       sg_to_gd <target_file> <storygraph_file> (defaults to Goodreads mode)");
+    eprintln!("       sg_to_gd            (interactive TUI mode)");
+    eprintln!();
+    eprintln!("Hardcover mode: when HARDCOVER_API_TOKEN is set (env or .env), ISBNs not found in the");
+    eprintln!("Hardcover CSV are resolved read-only against the Hardcover API (scopes: read:me, read:library,");
+    eprintln!("read:catalog). --no-api forces CSV-only; --audit-log writes the API resolutions to a CSV.");
     std::process::exit(1);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
-    
-    // args includes the binary name, so args.len() == 3 means two user arguments.
-    match args.len() {
-        1 => tui_mode(),
-        3 => {
-            // Backward compatible: two bare file paths default to Goodreads mode.
-            // A subcommand with only one file is a usage error.
-            if matches!(args[1].as_str(), "goodreads" | "hardcover") {
-                print_usage();
-            }
-            cli_mode(Target::Goodreads, &args[1], &args[2])
+
+    if args.len() == 1 {
+        return tui_mode();
+    }
+
+    match parse_args(&args) {
+        Ok(opts) => cli_mode(opts),
+        Err(e) => {
+            eprintln!("{}", e);
+            print_usage();
         }
-        4 => match args[1].as_str() {
-            "goodreads" => cli_mode(Target::Goodreads, &args[2], &args[3]),
-            "hardcover" => cli_mode(Target::Hardcover, &args[2], &args[3]),
-            _ => print_usage(),
-        },
-        _ => print_usage(),
     }
 }

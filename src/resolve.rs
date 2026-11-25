@@ -1,0 +1,381 @@
+//! API resolution for Hardcover mode: the CSV diff stays the first choice, and
+//! the read-only Hardcover API is consulted only for rows the CSV could not
+//! decide — ISBN misses (and thereby ambiguous fuzzy matches, which are always
+//! ISBN misses) — to produce a suggested verdict with evidence. Nothing is
+//! applied automatically here; callers apply suggestions after user confirmation
+//! (TUI) or directly (CLI).
+
+use crate::hardcover_api::{
+    BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, book_link, edition_link,
+    status_name,
+};
+use crate::utils::{DuplicateResolution, FuzzyMatch, StorygraphRow, TargetBook, check_if_exists_already, isbn_variants};
+use fuzzy_matcher::FuzzyMatcher;
+use fuzzy_matcher::skim::SkimMatcherV2;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionKind {
+    /// The Book is on the user's live shelf (the CSV export was stale or held a
+    /// different edition's ISBN) — suggest skipping the row.
+    ShelfHit,
+    /// Found in the Hardcover catalog but not on any shelf — keep in the export,
+    /// annotated with the resolved Book/Edition.
+    CatalogHit,
+    /// Not found anywhere — the CSV verdict stands.
+    Unresolved,
+}
+
+impl ResolutionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ResolutionKind::ShelfHit => "shelf hit",
+            ResolutionKind::CatalogHit => "catalog hit",
+            ResolutionKind::Unresolved => "unresolved",
+        }
+    }
+}
+
+/// The API's answer for one Storygraph row: a suggested verdict plus
+/// human-readable evidence (shelf status, edition, permanent link).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApiResolution {
+    /// Index into the cleaned Storygraph row list (same indexing as FuzzyMatch).
+    pub sg_index: usize,
+    pub isbn: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub kind: ResolutionKind,
+    /// True when the row also fuzzy-matched 2+ target rows (ambiguous match).
+    pub ambiguous: bool,
+    pub suggestion: DuplicateResolution,
+    pub evidence: String,
+    pub book_id: Option<i64>,
+    pub book_slug: Option<String>,
+    pub edition_id: Option<i64>,
+    pub shelf_status_id: Option<i64>,
+    /// Permanent Hardcover link (hardcover.app/id/book/{id}).
+    pub link: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolveOutcome {
+    /// One entry per triggered (ISBN-missed) Storygraph row.
+    pub resolutions: Vec<ApiResolution>,
+    /// Cleaned-list indices the API suggests skipping (shelf hits).
+    pub skip_sg_indices: Vec<usize>,
+    /// Non-fatal problems (API errors); when set, results are CSV-only.
+    pub warnings: Vec<String>,
+    /// Number of API requests issued during resolution.
+    pub api_requests: u64,
+}
+
+/// One row of the optional audit log.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditRow {
+    pub sg_index: usize,
+    pub title: String,
+    pub isbn: String,
+    pub kind: String,
+    pub suggestion: String,
+    pub evidence: String,
+    pub book_slug: String,
+    pub edition_id: String,
+    pub shelf_status: String,
+    pub link: String,
+}
+
+pub fn audit_rows(outcome: &ResolveOutcome) -> Vec<AuditRow> {
+    outcome
+        .resolutions
+        .iter()
+        .map(|r| AuditRow {
+            sg_index: r.sg_index,
+            title: r.title.clone().unwrap_or_default(),
+            isbn: r.isbn.clone(),
+            kind: if r.ambiguous {
+                format!("ambiguous {}", r.kind.as_str())
+            } else {
+                r.kind.as_str().to_string()
+            },
+            suggestion: match r.suggestion {
+                DuplicateResolution::KeepBoth => "keep".to_string(),
+                DuplicateResolution::SkipStorygraph => "skip".to_string(),
+            },
+            evidence: r.evidence.clone(),
+            book_slug: r.book_slug.clone().unwrap_or_default(),
+            edition_id: r.edition_id.map(|i| i.to_string()).unwrap_or_default(),
+            shelf_status: r.shelf_status_id.map(status_name).unwrap_or("").to_string(),
+            link: r.link.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Write the audit log CSV (only called when the API resolved something).
+pub fn save_audit_log(outcome: &ResolveOutcome, filename: &str) -> Result<(), String> {
+    let file = std::fs::File::create(filename).map_err(|e| e.to_string())?;
+    let mut writer = csv::Writer::from_writer(file);
+    for row in audit_rows(outcome) {
+        writer.serialize(row).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Record an API failure and the CSV-only consequence in the outcome.
+fn warn_csv_only(outcome: &mut ResolveOutcome, e: &crate::hardcover_api::ApiError) {
+    outcome
+        .warnings
+        .push(format!("Hardcover API unavailable ({}); using CSV-only results", e));
+}
+
+/// Evidence string for a shelf hit.
+fn shelf_hit_evidence(ub: &UserBook) -> String {
+    format!(
+        "already on your Hardcover shelf ({}), edition {} ({}) — {}",
+        ub.status_name(),
+        ub.edition_id,
+        if !ub.edition_isbn_13.is_empty() {
+            ub.edition_isbn_13.clone()
+        } else {
+            ub.edition_isbn_10.clone()
+        },
+        edition_link(ub.edition_id)
+    )
+}
+
+/// Resolve every Storygraph row whose ISBN is not in the target CSV against the
+/// Hardcover API. Pure orchestration over the `HardcoverApi` seam; any API
+/// failure aborts to CSV-only results with a warning.
+pub fn resolve<T: TargetBook>(
+    api: &dyn HardcoverApi,
+    target_rows: &[T],
+    sg_rows: &[StorygraphRow],
+    fuzzy_matches: &[FuzzyMatch],
+) -> ResolveOutcome {
+    let mut outcome = ResolveOutcome::default();
+
+    // Trigger: ISBN misses. Ambiguous fuzzy matches are a subset of these
+    // (find_fuzzy_matches skips ISBN-matched rows), noted in the evidence.
+    let misses: Vec<usize> = (0..sg_rows.len())
+        .filter(|&i| !check_if_exists_already(target_rows, &sg_rows[i].isbn))
+        .collect();
+    if misses.is_empty() {
+        return outcome; // lazy: no triggers, no API calls at all
+    }
+    let ambiguous: HashMap<usize, usize> = {
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for m in fuzzy_matches {
+            *counts.entry(m.storygraph_index).or_insert(0) += 1;
+        }
+        counts
+    };
+
+    // Step 1: one batched editions lookup for all missed ISBNs (both formats).
+    let mut query_isbns: Vec<String> = Vec::new();
+    for &i in &misses {
+        for v in isbn_variants(&sg_rows[i].isbn) {
+            if !query_isbns.contains(&v) {
+                query_isbns.push(v);
+            }
+        }
+    }
+    let editions = match api.editions_by_isbns(&query_isbns) {
+        Ok(e) => e,
+        Err(e) => {
+            warn_csv_only(&mut outcome, &e);
+            return outcome;
+        }
+    };
+    let mut edition_by_isbn: HashMap<String, Edition> = HashMap::new();
+    for ed in editions.into_iter().filter(|e| e.is_usable()) {
+        for v in isbn_variants(&ed.isbn_13).into_iter().chain(isbn_variants(&ed.isbn_10)) {
+            edition_by_isbn.entry(v).or_insert_with(|| ed.clone());
+        }
+    }
+
+    // Steps 2-3: per leftover miss, exact ISBN search, then verified
+    // title+author search. Each hit still needs the book's details for an
+    // edition to annotate.
+    let mut resolved_book: HashMap<usize, (i64, String)> = HashMap::new(); // sg_index -> (book_id, slug)
+    for &i in &misses {
+        let isbn = &sg_rows[i].isbn;
+        if let Some(ed) = isbn_variants(isbn).iter().find_map(|v| edition_by_isbn.get(v)) {
+            resolved_book.insert(i, (ed.book_id, ed.book_slug.clone().unwrap_or_default()));
+        }
+    }
+    for &i in &misses {
+        if resolved_book.contains_key(&i) {
+            continue;
+        }
+        let isbn = sg_rows[i].isbn.clone();
+        let title = sg_rows[i].title.clone().unwrap_or_default();
+        let author = sg_rows[i].author.clone().unwrap_or_default();
+
+        let hits = match api.search_books(&isbn, &SearchOptions::exact_isbn()) {
+            Ok(h) => h,
+            Err(e) => {
+                outcome.warnings.push(format!("Hardcover API unavailable ({}); using CSV-only results", e));
+                return outcome;
+            }
+        };
+        if let Some(hit) = hits.iter().find(|h| h.carries_isbn(&isbn)) {
+            resolved_book.insert(i, (hit.book_id, hit.slug.clone()));
+            continue;
+        }
+
+        // Title+author fallback, accepted only on positive verification.
+        let query = format!("{} {}", title, author);
+        let hits = match api.search_books(&query, &SearchOptions::title_author()) {
+            Ok(h) => h,
+            Err(e) => {
+                outcome.warnings.push(format!("Hardcover API unavailable ({}); using CSV-only results", e));
+                return outcome;
+            }
+        };
+        if let Some(hit) = hits.iter().find(|h| verifies(&isbn, title.as_str(), author.as_str(), h)) {
+            resolved_book.insert(i, (hit.book_id, hit.slug.clone()));
+        }
+    }
+
+    // Live shelf check, fetched once, only because triggers exist.
+    let shelf = match api.my_user_books() {
+        Ok(s) => s,
+        Err(e) => {
+            warn_csv_only(&mut outcome, &e);
+            return outcome;
+        }
+    };
+
+    let shelf_by_book: HashMap<i64, &UserBook> =
+        shelf.iter().map(|ub| (ub.book_id, ub)).collect();
+
+    for &i in &misses {
+        let sg = &sg_rows[i];
+        let ambiguous_here = ambiguous.get(&i).copied().unwrap_or(0) >= 2;
+        let (kind, suggestion, mut evidence, book_id, book_slug, edition_id, shelf_status_id) =
+            match resolved_book.get(&i) {
+                Some((book_id, slug)) => {
+                    let book_id = *book_id;
+                    // Fetch details for the edition to annotate (best effort).
+                    let (edition_id, edition_label) = match api.book_details(book_id) {
+                        Ok(Some(details)) => {
+                            let e = details.edition_for_isbn(&sg.isbn);
+                            (e.map(|e| e.id), e.map(|e| e.label()))
+                        }
+                        _ => (None, None),
+                    };
+                    match shelf_by_book.get(&book_id) {
+                        Some(ub) => (
+                            ResolutionKind::ShelfHit,
+                            DuplicateResolution::SkipStorygraph,
+                            shelf_hit_evidence(ub),
+                            Some(book_id),
+                            Some(slug.clone()),
+                            Some(ub.edition_id),
+                            Some(ub.status_id),
+                        ),
+                        None => (
+                            ResolutionKind::CatalogHit,
+                            DuplicateResolution::KeepBoth,
+                            format!(
+                                "found in Hardcover catalog as book {} — {}",
+                                book_id,
+                                match (&edition_id, &edition_label) {
+                                    (Some(eid), Some(label)) => format!("{} ({})", label, edition_link(*eid)),
+                                    (Some(eid), None) => format!("edition {} ({})", eid, edition_link(*eid)),
+                                    _ => "edition unknown".to_string(),
+                                }
+                            ),
+                            Some(book_id),
+                            Some(slug.clone()),
+                            edition_id,
+                            None,
+                        ),
+                    }
+                }
+                None => {
+                    // No catalog identity; still a shelf hit if a shelf entry's
+                    // edition carries this ISBN directly.
+                    match shelf.iter().find(|ub| ub.matches_isbn(&sg.isbn)) {
+                        Some(ub) => (
+                            ResolutionKind::ShelfHit,
+                            DuplicateResolution::SkipStorygraph,
+                            shelf_hit_evidence(ub),
+                            Some(ub.book_id),
+                            None,
+                            Some(ub.edition_id),
+                            Some(ub.status_id),
+                        ),
+                        None => (
+                            ResolutionKind::Unresolved,
+                            DuplicateResolution::KeepBoth,
+                            "not found in Hardcover catalog — unresolved via API".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                        ),
+                    }
+                }
+            };
+
+        if ambiguous_here {
+            evidence = format!("ambiguous fuzzy match; {}", evidence);
+        }
+
+        if suggestion == DuplicateResolution::SkipStorygraph {
+            outcome.skip_sg_indices.push(i);
+        }
+        outcome.resolutions.push(ApiResolution {
+            sg_index: i,
+            isbn: sg.isbn.clone(),
+            title: sg.title.clone(),
+            author: sg.author.clone(),
+            kind,
+            ambiguous: ambiguous_here,
+            suggestion,
+            evidence,
+            book_id,
+            book_slug,
+            edition_id,
+            shelf_status_id,
+            link: book_id.map(book_link),
+        });
+    }
+
+    outcome.api_requests = api.request_count();
+    outcome
+}
+
+/// Positive verification of a title+author search hit: the hit's ISBN list
+/// contains the Storygraph ISBN, or title (incl. alternative titles) and
+/// author both match closely.
+fn verifies(isbn: &str, sg_title: &str, sg_author: &str, hit: &BookSearchHit) -> bool {
+    if hit.carries_isbn(isbn) {
+        return true;
+    }
+    let matcher = SkimMatcherV2::default();
+    let title_ok = {
+        let mut titles = vec![hit.title.clone()];
+        titles.extend(hit.alternative_titles.iter().cloned());
+        titles.iter().any(|t| {
+            if let (Some(score), Some(self_score)) = (
+                matcher.fuzzy_match(t, sg_title),
+                matcher.fuzzy_match(t, t),
+            ) && self_score > 0
+            {
+                score as f32 / self_score as f32 * 100.0 >= 85.0
+            } else {
+                false
+            }
+        })
+    };
+    let author_l = sg_author.to_lowercase();
+    let author_ok = !author_l.is_empty()
+        && hit
+            .author_names
+            .iter()
+            .any(|a| a.to_lowercase().contains(&author_l) || author_l.contains(&a.to_lowercase()));
+    title_ok && author_ok
+}

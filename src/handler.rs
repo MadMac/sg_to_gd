@@ -32,6 +32,11 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 app.go_back();
             }
         }
+        KeyCode::Char('t') => {
+            if app.screen == Screen::FileSelection || app.screen == Screen::DuplicateReview {
+                app.toggle_api_fallback();
+            }
+        }
         KeyCode::Char('?') => {
             // Help overlay could be added here
         }

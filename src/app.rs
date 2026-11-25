@@ -1,3 +1,4 @@
+use crate::resolve::{ApiResolution, ResolutionKind};
 use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows_with_indices, save_export, save_hardcover_export, selected_source_indices, validate_file};
 use std::collections::HashMap;
 use ratatui::widgets::ListState;
@@ -63,6 +64,16 @@ pub struct App {
     pub fuzzy_matches: Vec<FuzzyMatch>,
     pub current_match_index: usize,
     pub resolutions: HashMap<usize, DuplicateResolution>,
+
+    // Hardcover API fallback (read-only). Review items are fuzzy matches followed
+    // by API shelf-hit items; current_match_index indexes that combined list.
+    pub api_enabled: bool,
+    pub api_ran: bool,
+    pub api_resolutions: Vec<ApiResolution>,
+    pub api_warnings: Vec<String>,
+    /// Verdicts for API shelf-hit review items, keyed by their index in the
+    /// shelf-hit list (virtual review index minus fuzzy_matches.len()).
+    pub api_verdicts: HashMap<usize, DuplicateResolution>,
 }
 
 impl Default for App {
@@ -100,6 +111,11 @@ impl Default for App {
             fuzzy_matches: Vec::new(),
             current_match_index: 0,
             resolutions: HashMap::new(),
+            api_enabled: true,
+            api_ran: false,
+            api_resolutions: Vec::new(),
+            api_warnings: Vec::new(),
+            api_verdicts: HashMap::new(),
         }
     }
 }
@@ -262,10 +278,14 @@ impl App {
             Target::Goodreads => find_fuzzy_matches(&self.goodreads_rows, &self.storygraph_rows, 200),
             Target::Hardcover => find_fuzzy_matches(&self.hardcover_rows, &self.storygraph_rows, 200),
         };
-        
+
+        // Hardcover API fallback (read-only); suggestions are pre-set in the
+        // review, nothing is applied without confirmation.
+        self.run_api_fallback();
+
         self.progress = 100;
-        
-        if !self.fuzzy_matches.is_empty() {
+
+        if !self.fuzzy_matches.is_empty() || !self.shelf_hit_items().is_empty() {
             self.current_match_index = 0;
             self.status = AppStatus::Complete;
             self.screen = Screen::DuplicateReview;
@@ -275,8 +295,88 @@ impl App {
             self.status = AppStatus::Complete;
             self.screen = Screen::Results;
         }
-        
+
         Ok(())
+    }
+
+    /// Run the read-only API fallback for the current rows (Hardcover mode only,
+    /// when enabled and a token is available) and pre-seed review suggestions.
+    pub fn run_api_fallback(&mut self) {
+        self.api_ran = false;
+        self.api_resolutions.clear();
+        self.api_warnings.clear();
+        self.api_verdicts.clear();
+        self.resolutions.clear();
+        if self.target == Target::Hardcover && self.api_enabled {
+            match crate::hardcover_api::load_api_token() {
+                Ok(token) => {
+                    let api = crate::hardcover_api::HttpHardcoverApi::new(token);
+                    let outcome = crate::resolve::resolve(
+                        &api,
+                        &self.hardcover_rows,
+                        &self.storygraph_rows,
+                        &self.fuzzy_matches,
+                    );
+                    self.api_warnings = outcome.warnings;
+                    self.api_resolutions = outcome.resolutions;
+                    self.api_ran = true;
+                    // Pre-seed fuzzy match resolutions from API suggestions
+                    for (mi, m) in self.fuzzy_matches.iter().enumerate() {
+                        if let Some(r) = self
+                            .api_resolutions
+                            .iter()
+                            .find(|r| r.sg_index == m.storygraph_index)
+                        {
+                            self.resolutions.insert(mi, r.suggestion);
+                        }
+                    }
+                    // Pre-seed shelf-hit review items with their suggestion
+                    let suggestions: Vec<DuplicateResolution> = self
+                        .shelf_hit_items()
+                        .into_iter()
+                        .map(|r| r.suggestion)
+                        .collect();
+                    for (i, s) in suggestions.into_iter().enumerate() {
+                        self.api_verdicts.insert(i, s);
+                    }
+                }
+                Err(e) => {
+                    self.api_warnings.push(e);
+                }
+            }
+        }
+    }
+
+    /// Toggle the read-only Hardcover API fallback for this run. On the review
+    /// screen the resolution is re-run (or cleared) immediately.
+    pub fn toggle_api_fallback(&mut self) {
+        self.api_enabled = !self.api_enabled;
+        if self.screen == Screen::DuplicateReview {
+            self.current_match_index = 0;
+            self.run_api_fallback();
+        }
+    }
+
+    /// API resolutions that change the export (shelf hits), in review order.
+    /// Rows that already have fuzzy matches are excluded here — they appear as
+    /// fuzzy review items with the API suggestion pre-set and evidence shown.
+    pub fn shelf_hit_items(&self) -> Vec<&ApiResolution> {
+        let fuzzy_sgs: std::collections::HashSet<usize> =
+            self.fuzzy_matches.iter().map(|m| m.storygraph_index).collect();
+        self.api_resolutions
+            .iter()
+            .filter(|r| r.kind == ResolutionKind::ShelfHit && !fuzzy_sgs.contains(&r.sg_index))
+            .collect()
+    }
+
+    /// The API resolution for a given cleaned Storygraph row index, if any.
+    pub fn api_resolution_for_sg(&self, sg_index: usize) -> Option<&ApiResolution> {
+        self.api_resolutions.iter().find(|r| r.sg_index == sg_index)
+    }
+
+    /// Total review items: fuzzy matches followed by API shelf-hit items.
+    pub fn review_total(&self) -> usize {
+        self.fuzzy_matches.len() + self.shelf_hit_items().len()
     }
     
     /// Build export rows from storygraph_rows, skipping the given cleaned-list
@@ -347,6 +447,10 @@ impl App {
             self.storygraph_rows.clear();
             self.storygraph_raw_indices.clear();
             self.storygraph_csv = None;
+            self.api_resolutions.clear();
+            self.api_warnings.clear();
+            self.api_verdicts.clear();
+            self.api_ran = false;
         } else {
             self.screen = Screen::FileSelection;
         }
@@ -355,58 +459,69 @@ impl App {
     }
     
     pub fn next_match(&mut self) {
-        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+        if self.current_match_index + 1 < self.review_total() {
             self.current_match_index += 1;
         }
     }
-    
+
     pub fn previous_match(&mut self) {
         if self.current_match_index > 0 {
             self.current_match_index -= 1;
         }
     }
-    
-    pub fn set_resolution(&mut self, resolution: DuplicateResolution) {
-        self.resolutions.insert(self.current_match_index, resolution);
+
+    /// Set the verdict for the review item at a virtual index (fuzzy matches
+    /// first, then API shelf-hit items).
+    pub fn set_resolution_at(&mut self, index: usize, resolution: DuplicateResolution) {
+        if index < self.fuzzy_matches.len() {
+            self.resolutions.insert(index, resolution);
+        } else {
+            self.api_verdicts
+                .insert(index - self.fuzzy_matches.len(), resolution);
+        }
     }
-    
+
+    pub fn set_resolution(&mut self, resolution: DuplicateResolution) {
+        self.set_resolution_at(self.current_match_index, resolution);
+    }
+
     pub fn accept_current(&mut self) {
         self.set_resolution(DuplicateResolution::KeepBoth);
-        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+        if self.current_match_index + 1 < self.review_total() {
             self.next_match();
         } else {
             // If this was the last match, automatically continue
             self.apply_resolutions_and_continue();
         }
     }
-    
+
     pub fn skip_current(&mut self) {
         self.set_resolution(DuplicateResolution::SkipStorygraph);
-        if self.current_match_index + 1 < self.fuzzy_matches.len() {
+        if self.current_match_index + 1 < self.review_total() {
             self.next_match();
         } else {
             // If this was the last match, automatically continue
             self.apply_resolutions_and_continue();
         }
     }
-    
+
     pub fn accept_all(&mut self) {
-        for i in 0..self.fuzzy_matches.len() {
-            self.resolutions.insert(i, DuplicateResolution::KeepBoth);
+        for i in 0..self.review_total() {
+            self.set_resolution_at(i, DuplicateResolution::KeepBoth);
         }
         self.apply_resolutions_and_continue();
     }
-    
+
     pub fn skip_all(&mut self) {
-        for i in 0..self.fuzzy_matches.len() {
-            self.resolutions.insert(i, DuplicateResolution::SkipStorygraph);
+        for i in 0..self.review_total() {
+            self.set_resolution_at(i, DuplicateResolution::SkipStorygraph);
         }
         self.apply_resolutions_and_continue();
     }
-    
+
     pub fn apply_resolutions_and_continue(&mut self) {
         let mut sg_indices_to_skip: Vec<usize> = Vec::new();
-        
+
         for (match_idx, fuzzy_match) in self.fuzzy_matches.iter().enumerate() {
             if let Some(resolution) = self.resolutions.get(&match_idx) {
                 match resolution {
@@ -421,12 +536,31 @@ impl App {
                 sg_indices_to_skip.push(fuzzy_match.storygraph_index);
             }
         }
-        
+
+        // API shelf-hit items (pre-seeded with the API suggestion; the user can
+        // override each one in the review).
+        let shelf_hits: Vec<usize> = self
+            .shelf_hit_items()
+            .into_iter()
+            .map(|r| r.sg_index)
+            .collect();
+        for (i, sg_idx) in shelf_hits.iter().enumerate() {
+            let verdict = self
+                .api_verdicts
+                .get(&i)
+                .copied()
+                .unwrap_or(DuplicateResolution::SkipStorygraph);
+            if verdict == DuplicateResolution::SkipStorygraph {
+                sg_indices_to_skip.push(*sg_idx);
+            }
+        }
+
         self.export_rows = self.find_missing_rows_filtered(|idx| !sg_indices_to_skip.contains(&idx));
         self.output_file = Some(generate_output_filename_with_mode(self.target));
         self.screen = Screen::Results;
         self.fuzzy_matches.clear();
         self.resolutions.clear();
+        self.api_verdicts.clear();
         self.current_match_index = 0;
     }
     
