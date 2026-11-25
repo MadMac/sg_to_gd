@@ -1,13 +1,17 @@
 # Triage Labels
 
-The following labels are used by the `triage` skill:
+The skills speak in terms of five canonical triage roles. This file maps those roles to the actual label strings used in this repo's issue tracker.
 
-| Label | Role | Description |
-|-------|------|-------------|
-| `needs-triage` | Needs triage | New issues that haven't been reviewed yet |
-| `needs-info` | Needs info | Issues requiring additional information |
-| `ready-for-agent` | Ready for agent | Issues ready for an agent to work on |
-| `ready-for-human` | Ready for human | Issues requiring human review or action |
-| `wontfix` | Won't fix | Issues that won't be addressed |
+| Label in mattpocock/skills | Label in our tracker | Meaning                                  |
+| -------------------------- | -------------------- | ---------------------------------------- |
+| `needs-triage`             | `needs-triage`       | Maintainer needs to evaluate this issue  |
+| `needs-info`               | `needs-info`         | Waiting on reporter for more information |
+| `ready-for-agent`          | `ready-for-agent`    | Fully specified, ready for an AFK agent  |
+| `ready-for-human`          | `ready-for-human`    | Requires human implementation            |
+| `wontfix`                  | `wontfix`            | Will not be actioned                     |
 
-These labels are applied as directory markers or file tags within `.scratch/<feature>/`.
+When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
+
+In this repo the labels are recorded as `Triage Label:` / `Status:` lines in the markdown files under `.scratch/<feature>/` (see `issue-tracker.md`).
+
+Edit the right-hand column to match whatever vocabulary you actually use.
