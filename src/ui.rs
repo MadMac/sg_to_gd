@@ -2,7 +2,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 use crate::app::{ActiveSelection, App, AppStatus, Screen};
@@ -27,11 +27,198 @@ pub fn draw(f: &mut Frame, app: &App) {
         Screen::FileSelection => draw_file_selection(f, app, layout[0]),
         Screen::Results => draw_results(f, app, layout[0]),
         Screen::DuplicateReview => draw_duplicate_review(f, app, layout[0]),
+        Screen::PlanPreview => draw_plan_preview(f, app, layout[0]),
+        Screen::ApplyingWrites => draw_applying_writes(f, app, layout[0]),
         Screen::Error => draw_error(f, app, layout[0]),
     }
-    
+
+    // Help overlay (`?`) on top of any screen
+    if app.show_help {
+        draw_help_overlay(f, rect);
+    }
+
     // Draw status bar
     draw_status_bar(f, app, layout[1]);
+}
+
+/// `?` overlay: what each sync option does to the user's books.
+fn draw_help_overlay(f: &mut Frame, area: Rect) {
+    let lines = vec![
+        Line::from(Span::raw("Hardcover sync — what happens to your books").fg(Color::Cyan).bold()),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw("Goal: a canonical shelf — one entry per book, on the edition Storygraph tracks.").fg(Color::White)),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw("Every Storygraph book is checked against your live Hardcover shelf (not just the CSV):").fg(Color::Gray)),
+        Line::from(Span::raw("  • already on a shelf  -> left out of the CSV export; if it points at another").fg(Color::Gray)),
+        Line::from(Span::raw("    edition, the entry is switched to the Storygraph edition (status/rating/review kept)").fg(Color::Gray)),
+        Line::from(Span::raw("  • several entries for one book -> the duplicates are deleted (default on; that row's").fg(Color::Gray)),
+        Line::from(Span::raw("    rating/review/progress are lost, the reading journal survives)").fg(Color::Gray)),
+        Line::from(Span::raw("  • in the catalog only -> added to Want to Read on the Storygraph edition").fg(Color::Gray)),
+        Line::from(Span::raw("  • not found anywhere -> stays in the CSV export as the fallback").fg(Color::Gray)),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw("Keys: t = API fallback on/off | w = all writes on/off | d = dedup deletes on/off").fg(Color::Yellow)),
+        Line::from(Span::raw("Review: Enter = accept the recommendation for this book | a = accept all").fg(Color::Yellow)),
+        Line::from(Span::raw("        y/n = override keep/skip | e/x/d = toggle edition switch / add / delete").fg(Color::Yellow)),
+        Line::from(Span::raw("Preview: Enter = apply everything listed | b = back to adjust").fg(Color::Yellow)),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw("No API token? The run is CSV-only — no shelf check, switches, dedup, or adds.").fg(Color::Red)),
+        Line::from(Span::raw("")),
+        Line::from(Span::raw("Press ? or Esc to close").fg(Color::Gray)),
+    ];
+    let block = Block::default()
+        .title(" Help ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Cyan));
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    let width = 76.min(area.width.saturating_sub(4));
+    let height = 22.min(area.height.saturating_sub(4));
+    let overlay = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, overlay);
+    f.render_widget(para, overlay);
+}
+
+/// Progress screen while the confirmed writes are applied in the background:
+/// counter, the action currently in flight, and live warnings. The UI keeps
+/// rendering because the main loop polls the worker channel.
+fn draw_applying_writes(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" Applying changes to your Hardcover shelf… ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Green));
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(0)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let (done, total) = app
+        .writes_progress
+        .as_ref()
+        .map(|p| p.snapshot())
+        .map(|(d, t, _r)| (d, t))
+        .unwrap_or((0, 0));
+    let header = Paragraph::new(format!("Applying changes… {}/{}", done, total))
+        .style(Style::new().fg(Color::Green).bold())
+        .alignment(Alignment::Center);
+    f.render_widget(header, vertical[0]);
+
+    let current = app
+        .writes_current
+        .as_ref()
+        .map(|c| c.lock().unwrap().clone())
+        .unwrap_or_default();
+    let current_para = Paragraph::new(if current.is_empty() {
+        String::new()
+    } else {
+        format!("Now: {}", current)
+    })
+    .style(Style::new().fg(Color::White))
+    .alignment(Alignment::Center)
+    .wrap(Wrap { trim: false });
+    f.render_widget(current_para, vertical[1]);
+
+    let note = Paragraph::new("One change at a time — the API rejects concurrent writes. Esc/q: cancel after the current change.")
+        .style(Style::new().fg(Color::Gray))
+        .alignment(Alignment::Center);
+    f.render_widget(note, vertical[2]);
+
+    let warnings: Vec<Line> = app
+        .api_warnings
+        .iter()
+        .take(5)
+        .map(|w| Line::from(Span::raw(format!("Warning: {}", truncate_str(w, 140))).fg(Color::Yellow)))
+        .collect();
+    let warn_para = Paragraph::new(if warnings.is_empty() {
+        vec![Line::from(Span::raw(""))]
+    } else {
+        warnings
+    })
+    .wrap(Wrap { trim: false });
+    f.render_widget(warn_para, vertical[3]);
+
+    let footer = Paragraph::new("Please wait — you will land on the results screen when done")
+        .style(Style::new().fg(Color::Gray))
+        .alignment(Alignment::Center);
+    f.render_widget(footer, vertical[4]);
+}
+
+/// The "what will happen" screen: every selected planned write with its
+/// consequence. Nothing is applied until the user confirms here.
+fn draw_plan_preview(f: &mut Frame, app: &App, area: Rect) {
+    let block = Block::default()
+        .title(" What will happen — confirm to apply ")
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Yellow));
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(0)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let header = if app.writes_enabled {
+        Paragraph::new(format!(
+            "{} planned change(s) for your Hardcover shelf — nothing has been applied yet",
+            app.selected_planned_actions().len()
+        ))
+        .style(Style::new().fg(Color::Yellow).bold())
+        .alignment(Alignment::Center)
+    } else {
+        Paragraph::new("Writes are off for this run — only the CSV export will be written")
+            .style(Style::new().fg(Color::Yellow).bold())
+            .alignment(Alignment::Center)
+    };
+    f.render_widget(header, vertical[0]);
+
+    // Short, link-free action text (full links stay in the audit log) with
+    // wrapping, so no row is ever cut off horizontally; ↑/↓ scrolls the list.
+    let mut lines: Vec<Line> = Vec::new();
+    for (r, _j, a) in app.selected_planned_actions() {
+        let title = r.title.clone().unwrap_or_else(|| r.isbn.clone());
+        let color = if a.is_delete() { Color::Red } else { Color::Green };
+        let note = if a.is_delete() {
+            " — irreversible for this row: rating/review/progress lost, journal survives"
+        } else if matches!(a, crate::resolve::PlanAction::SwitchEdition { .. }) {
+            " — status, rating and review are kept"
+        } else {
+            " — new Want to Read entry on the Storygraph edition"
+        };
+        lines.push(Line::from(Span::raw(format!("• {}: {}{}", title, a.describe_short(), note))).fg(color));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::raw(
+            "No shelf changes planned — only the CSV export will be written",
+        )));
+    }
+    let body = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((app.preview_scroll, 0));
+    f.render_widget(body, vertical[1]);
+
+    let footer = Paragraph::new("↑/↓: Scroll | Enter/c: apply and continue | b: back to review | ?: help | q: quit")
+        .style(Style::new().fg(Color::Gray))
+        .alignment(Alignment::Center);
+    f.render_widget(footer, vertical[2]);
 }
 
 fn draw_mode_selection(f: &mut Frame, app: &App, area: Rect) {
@@ -669,6 +856,13 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
             }
             None => "Resolving via Hardcover API...".to_string(),
         },
+        AppStatus::ApplyingWrites => match &app.writes_progress {
+            Some(p) => {
+                let (done, total, _reqs) = p.snapshot();
+                format!("Applying changes... {}/{}", done, total)
+            }
+            None => "Applying changes...".to_string(),
+        },
         AppStatus::Complete => "Complete".to_string(),
         AppStatus::Error(_) => "Error".to_string(),
     };
@@ -687,15 +881,22 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
                     ActiveSelection::StorygraphFile => "Storygraph",
                 };
                 let api_hint = if app.target == Target::Hardcover {
-                    format!(" | t: API fallback {}", if app.api_enabled { "on" } else { "off" })
+                    format!(
+                        " | t: API {} | w: writes {} | d: dedup {}",
+                        on_off(app.api_enabled),
+                        on_off(app.writes_enabled),
+                        on_off(app.dedup_enabled)
+                    )
                 } else {
                     String::new()
                 };
-                format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | q: Quit{}", active_text, api_hint)
+                format!("Selecting: {} | Tab: Switch | ↑/↓: Navigate | Enter: Select | p: Process | b: Back | ?: Help | q: Quit{}", active_text, api_hint)
             }
         }
-        Screen::Results => "Space: Toggle | s: Save | b: Back | q: Quit".to_string(),
-        Screen::DuplicateReview => "y: Keep | n: Skip | a: Keep All | s: Skip All | c: Continue | e: Switch edition | d: Dedup delete | x: Add via API | t: API on/off | q: Quit".to_string(),
+        Screen::Results => "Space: Toggle | s: Save | b: Back | ?: Help | q: Quit".to_string(),
+        Screen::DuplicateReview => "Enter/y: Accept recommendation | n: Skip | a: Accept all recommendations | s: Skip all | c: Continue | e: Switch | x: Add | d: Delete | t: API on/off | ?: Help | q: Quit".to_string(),
+        Screen::PlanPreview => "↑/↓: Scroll | Enter/c: Apply and continue | b: Back to review | ?: Help | q: Quit".to_string(),
+        Screen::ApplyingWrites => "Applying changes in the background… | Esc/q: Cancel after the current change | ?: Help".to_string(),
         Screen::Error => "Press any key to continue".to_string(),
     };
     
@@ -725,4 +926,8 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
 
 fn truncate_str(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
 }

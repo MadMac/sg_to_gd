@@ -376,7 +376,7 @@ fn test_set_user_book_edition_sends_update_mutation() {
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = serve_recording(
         listener,
-        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_books_by_pk":{"id":7}}}"#.to_string())],
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_book":{"id":7}}}"#.to_string())],
         record.clone(),
     );
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
@@ -384,8 +384,8 @@ fn test_set_user_book_edition_sends_update_mutation() {
     server.join().unwrap();
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].contains("update_user_books_by_pk"), "mutation document: {}", reqs[0]);
-    assert!(reqs[0].contains("_set"), "only edition_id is set: {}", reqs[0]);
+    assert!(reqs[0].contains("update_user_book"), "mutation document: {}", reqs[0]);
+    assert!(reqs[0].contains("edition_id"), "only edition_id is set: {}", reqs[0]);
     assert!(reqs[0].contains("200"), "variables carry the target edition: {}", reqs[0]);
     assert!(reqs[0].contains("7"), "variables carry the user_book id: {}", reqs[0]);
 }
@@ -398,14 +398,14 @@ fn test_delete_user_book_sends_delete_mutation() {
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = serve_recording(
         listener,
-        vec![("HTTP/1.1 200 OK", r#"{"data":{"delete_user_books_by_pk":{"id":8}}}"#.to_string())],
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"delete_user_book":{"id":8}}}"#.to_string())],
         record.clone(),
     );
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
     api.delete_user_book(8).expect("mutation ok");
     server.join().unwrap();
     let reqs = record.lock().unwrap().clone();
-    assert!(reqs[0].contains("delete_user_books_by_pk"), "delete mutation document: {}", reqs[0]);
+    assert!(reqs[0].contains("delete_user_book"), "delete mutation document: {}", reqs[0]);
 }
 
 #[test]
@@ -437,7 +437,7 @@ fn test_mutation_empty_result_is_an_error() {
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = serve_recording(
         listener,
-        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_books_by_pk":null}}"#.to_string())],
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"update_user_book":null}}"#.to_string())],
         record.clone(),
     );
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
@@ -454,7 +454,7 @@ fn test_add_user_book_sends_insert_mutation_and_returns_id() {
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = serve_recording(
         listener,
-        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_books_one":{"id":9001}}}"#.to_string())],
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_book":{"id":9001}}}"#.to_string())],
         record.clone(),
     );
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
@@ -463,7 +463,7 @@ fn test_add_user_book_sends_insert_mutation_and_returns_id() {
     server.join().unwrap();
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].contains("insert_user_books_one"), "insert mutation: {}", reqs[0]);
+    assert!(reqs[0].contains("insert_user_book"), "insert mutation: {}", reqs[0]);
     assert!(reqs[0].contains("42") && reqs[0].contains("200") && reqs[0].contains("1"), "book/edition/status variables: {}", reqs[0]);
 }
 
@@ -475,11 +475,51 @@ fn test_add_user_book_null_result_is_an_error() {
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = serve_recording(
         listener,
-        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_books_one":null}}"#.to_string())],
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_book":null}}"#.to_string())],
         record.clone(),
     );
     let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
     let err = api.add_user_book(42, 200, STATUS_WANT_TO_READ).expect_err("null insert must error");
     assert!(err.message.contains("42"), "error names the book: {}", err);
     server.join().unwrap();
+}
+
+#[test]
+fn test_is_write_unavailable_covers_both_403_shapes() {
+    use sg_to_gd::hardcover_api::{is_write_unavailable, WRITE_SCOPE};
+    // insufficient_scope naming the write scope
+    assert!(is_write_unavailable(&ApiError::new(
+        r#"insufficient_scope (missing scope: write:library)"#,
+        Some(403)
+    )));
+    // unsupported_operation — token cannot write at all
+    assert!(is_write_unavailable(&ApiError::new(
+        r#"HTTP 403: {"error":"unsupported_operation","error_description":"Not available to API token"}"#,
+        Some(403)
+    )));
+    // negatives: other 403s, other statuses, read-scope rejections
+    assert!(!is_write_unavailable(&ApiError::new("HTTP 403: forbidden", Some(403))));
+    assert!(!is_write_unavailable(&ApiError::new("unsupported_operation", Some(500))));
+    assert!(!is_write_unavailable(&ApiError::new("insufficient_scope read:catalog", Some(403))));
+    assert!(!is_write_unavailable(&ApiError::new("HTTP 401: unauthorized", Some(401))));
+    let _ = WRITE_SCOPE;
+}
+
+#[test]
+fn test_mutation_error_field_is_a_failure_not_success() {
+    use std::net::TcpListener;
+    // The singular mutations report application-level failures in `error` —
+    // a 200 with a non-null error must not be read as success.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = serve_recording(
+        listener,
+        vec![("HTTP/1.1 200 OK", r#"{"data":{"insert_user_book":{"id":null,"error":"book already on shelf"}}}"#.to_string())],
+        record.clone(),
+    );
+    let api = HttpHardcoverApi::with_endpoint("t".to_string(), &format!("http://{}/v1/graphql", addr));
+    let err = api.add_user_book(42, 200, STATUS_WANT_TO_READ).expect_err("error field must fail the insert");
+    server.join().unwrap();
+    assert!(err.message.contains("book already on shelf"), "the API's error message surfaces: {}", err);
 }

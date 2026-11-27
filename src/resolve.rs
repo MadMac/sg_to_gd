@@ -1,15 +1,16 @@
-//! API resolution for Hardcover mode: the CSV diff stays the first choice, and
-//! the read-only Hardcover API is consulted only for rows the CSV could not
-//! decide — ISBN misses (and thereby ambiguous fuzzy matches, which are always
-//! ISBN misses) — to produce a suggested verdict with evidence. Nothing is
+//! API resolution for Hardcover mode: the CSV diff stays the first choice for
+//! the export, and the read-only Hardcover API resolves every Storygraph row —
+//! ISBN misses and CSV-matched rows alike — against the catalog and the live
+//! shelf to produce a suggested verdict with evidence plus planned writes
+//! (edition switch / dedup / add) toward the canonical shelf. Nothing is
 //! applied automatically here; callers apply suggestions after user confirmation
 //! (TUI) or directly (CLI).
 
 use crate::hardcover_api::{
     ApiError, BookSearchHit, Edition, HardcoverApi, SearchOptions, UserBook, WRITE_SCOPE, book_link,
-    edition_link, is_missing_scope, status_name,
+    edition_link, is_write_unavailable, status_name,
 };
-use crate::utils::{DuplicateResolution, FuzzyMatch, StorygraphRow, TargetBook, check_if_exists_already, isbn_variants};
+use crate::utils::{DuplicateResolution, FuzzyMatch, StorygraphRow, TargetBook, isbn_variants};
 use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use std::collections::{HashMap, HashSet};
@@ -98,10 +99,42 @@ impl PlanAction {
         self.kind() == PlanKind::Add
     }
 
-    /// Review-screen default: switches and adds pre-selected, deletes opt-in
-    /// (destructive).
+    /// Review-screen default: every planned action is selected (dedup deletes
+    /// are default-on). Destructive deletes are gated by the plan-preview
+    /// confirmation and the global dedup opt-out, not by a per-book default.
     pub fn default_selected(&self) -> bool {
-        !self.is_delete()
+        true
+    }
+
+    /// Short, link-free description for on-screen previews (the audit log keeps
+    /// the full `describe()` with permanent links).
+    pub fn describe_short(&self) -> String {
+        match self {
+            PlanAction::SwitchEdition {
+                user_book_id,
+                from_edition_id,
+                to_edition_id,
+                to_label,
+            } => format!(
+                "switch edition of shelf entry {} from edition {} to {} ({})",
+                user_book_id, from_edition_id, to_edition_id, to_label
+            ),
+            PlanAction::DeleteDuplicate {
+                user_book_id,
+                edition_id,
+            } => format!(
+                "delete duplicate shelf entry {} (edition {})",
+                user_book_id, edition_id
+            ),
+            PlanAction::Add {
+                book_id,
+                edition_id,
+                label,
+            } => format!(
+                "add to Want to Read: book {} with edition {} ({})",
+                book_id, edition_id, label
+            ),
+        }
     }
 
     pub fn describe(&self) -> String {
@@ -335,39 +368,37 @@ fn shelf_hit_evidence(ub: &UserBook) -> String {
     )
 }
 
-/// Resolve every Storygraph row whose ISBN is not in the target CSV against the
-/// Hardcover API. Pure orchestration over the `HardcoverApi` seam; any API
-/// failure aborts to CSV-only results with a warning.
+/// Resolve every Storygraph row against the Hardcover catalog and the live
+/// shelf (the CSV match alone cannot detect wrong-edition or duplicate shelf
+/// entries). Pure orchestration over the `HardcoverApi` seam; any API failure
+/// aborts to CSV-only results with a warning.
 pub fn resolve<T: TargetBook>(
     api: &dyn HardcoverApi,
-    target_rows: &[T],
+    _target_rows: &[T],
     sg_rows: &[StorygraphRow],
     fuzzy_matches: &[FuzzyMatch],
 ) -> ResolveOutcome {
-    resolve_with_progress(api, target_rows, sg_rows, fuzzy_matches, &|_done, _total, _reqs| {})
+    resolve_with_progress(api, _target_rows, sg_rows, fuzzy_matches, &|_done, _total, _reqs| {})
 }
 
 /// Same as `resolve`, but reports progress: `progress(done, total, requests)`
-/// where `done`/`total` count resolved Storygraph rows (total = number of ISBN
-/// misses) and `requests` is the API request count so far.
+/// where `done`/`total` count resolved Storygraph rows (total = all rows) and
+/// `requests` is the API request count so far.
 pub fn resolve_with_progress<T: TargetBook>(
     api: &dyn HardcoverApi,
-    target_rows: &[T],
+    _target_rows: &[T],
     sg_rows: &[StorygraphRow],
     fuzzy_matches: &[FuzzyMatch],
     progress: &dyn Fn(usize, usize, u64),
 ) -> ResolveOutcome {
     let mut outcome = ResolveOutcome::default();
 
-    // Trigger: ISBN misses. Ambiguous fuzzy matches are a subset of these
-    // (find_fuzzy_matches skips ISBN-matched rows), noted in the evidence.
-    let misses: Vec<usize> = (0..sg_rows.len())
-        .filter(|&i| !check_if_exists_already(target_rows, &sg_rows[i].isbn))
-        .collect();
-    if misses.is_empty() {
-        return outcome; // lazy: no triggers, no API calls at all
-    }
-    let total = misses.len();
+    // Trigger: every Storygraph row. ISBN misses are the interesting cases, but
+    // matched rows are resolved too — the live shelf may hold the book under a
+    // different edition or as duplicate entries (a stale CSV cannot show that).
+    // Ambiguous fuzzy matches are noted in the evidence.
+    let triggers: Vec<usize> = (0..sg_rows.len()).collect();
+    let total = triggers.len();
     progress(0, total, api.request_count());
     let ambiguous: HashMap<usize, usize> = {
         let mut counts: HashMap<usize, usize> = HashMap::new();
@@ -379,7 +410,7 @@ pub fn resolve_with_progress<T: TargetBook>(
 
     // Step 1: one batched editions lookup for all missed ISBNs (both formats).
     let mut query_isbns: Vec<String> = Vec::new();
-    for &i in &misses {
+    for &i in &triggers {
         for v in isbn_variants(&sg_rows[i].isbn) {
             if !query_isbns.contains(&v) {
                 query_isbns.push(v);
@@ -409,7 +440,7 @@ pub fn resolve_with_progress<T: TargetBook>(
     // may need a book_details call for the edition to annotate.
     // sg_index -> (book_id, slug, edition if already known)
     let mut resolved_book: HashMap<usize, (i64, String, Option<Edition>)> = HashMap::new();
-    for &i in &misses {
+    for &i in &triggers {
         let isbn = &sg_rows[i].isbn;
         if let Some(ed) = isbn_variants(isbn).iter().find_map(|v| edition_by_isbn.get(v)) {
             resolved_book.insert(
@@ -420,7 +451,7 @@ pub fn resolve_with_progress<T: TargetBook>(
     }
     progress(resolved_book.len(), total, api.request_count());
     let mut processed = resolved_book.len();
-    for &i in &misses {
+    for &i in &triggers {
         if resolved_book.contains_key(&i) {
             continue;
         }
@@ -456,7 +487,7 @@ pub fn resolve_with_progress<T: TargetBook>(
         progress(processed, total, api.request_count());
     }
 
-    // Live shelf check, fetched once, only because triggers exist.
+    // Live shelf check, fetched once per run for all rows.
     let shelf = match api.my_user_books() {
         Ok(s) => s,
         Err(e) => {
@@ -473,7 +504,7 @@ pub fn resolve_with_progress<T: TargetBook>(
     }
     progress(total, total, api.request_count());
 
-    for &i in &misses {
+    for &i in &triggers {
         let sg = &sg_rows[i];
         let ambiguous_here = ambiguous.get(&i).copied().unwrap_or(0) >= 2;
         let mut rr = match resolved_book.get(&i) {
@@ -721,7 +752,8 @@ pub struct WriteOutcome {
     pub failed: usize,
     /// Planned actions never sent because a 403 disabled writes for the run.
     pub skipped: usize,
-    /// True when the API rejected the write scope (403 insufficient_scope).
+    /// True when the API rejected writes for the run (403 insufficient_scope or
+    /// unsupported_operation — the token cannot write at all).
     pub scope_disabled: bool,
 }
 
@@ -771,15 +803,32 @@ pub fn collect_planned_actions(
 }
 
 /// Apply planned writes sequentially (the API rejects concurrent writes).
-/// A 403 naming `write:library` disables all further writes for the run with a
-/// single warning; other per-item failures are recorded and the run continues.
+/// A 403 showing the token cannot write (insufficient_scope naming
+/// `write:library`, or `unsupported_operation`) disables all further writes
+/// for the run with a single warning; other per-item failures are recorded and
+/// the run continues.
 pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteOutcome {
+    apply_writes_with_progress(api, actions, &|_done, _total, _current| {}, &|| false)
+}
+
+/// Same as `apply_writes`, but reports progress and supports cooperative
+/// cancellation: `progress(done, total, current)` is called before each action
+/// (with that action's short description) and once more at the end; when
+/// `cancel()` returns true, the current action finishes but all remaining
+/// actions are recorded as skipped ("cancelled by user") without being sent.
+pub fn apply_writes_with_progress(
+    api: &dyn HardcoverApi,
+    actions: &[PlannedAction],
+    progress: &dyn Fn(usize, usize, &str),
+    cancel: &dyn Fn() -> bool,
+) -> WriteOutcome {
     let mut out = WriteOutcome::default();
     let mut writes_disabled = false;
+    let total = actions.len();
     // One insert per Book per run: a Storygraph list naming the same Book twice
     // must not create duplicate shelf entries.
     let mut added_books: HashSet<i64> = HashSet::new();
-    for pa in actions {
+    for (n, pa) in actions.iter().enumerate() {
         let result_for = |ok: bool, error: Option<String>, new_id: Option<i64>| WriteResult {
             sg_index: pa.sg_index,
             title: pa.title.clone(),
@@ -790,6 +839,19 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
             new_user_book_id: new_id,
             skipped_duplicate: false,
         };
+        if cancel() {
+            // Cooperative cancel: nothing more is sent; remaining actions are
+            // skipped, not failed and not attempted.
+            out.skipped += 1;
+            out.results.push(result_for(
+                false,
+                Some("cancelled by user".to_string()),
+                None,
+            ));
+            progress(n, total, "");
+            continue;
+        }
+        progress(n, total, &pa.action.describe_short());
         if writes_disabled {
             out.skipped += 1;
             out.results.push(result_for(
@@ -841,11 +903,11 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
             }
             Err(e) => {
                 out.failed += 1;
-                if is_missing_scope(&e, WRITE_SCOPE) {
+                if is_write_unavailable(&e) {
                     writes_disabled = true;
                     out.scope_disabled = true;
                     out.warnings.push(format!(
-                        "Hardcover API token lacks the {} scope — writes disabled for this run ({}); the CSV export is unaffected",
+                        "Hardcover API token cannot write (needs the {} scope) — writes disabled for this run ({}); the CSV export is unaffected",
                         WRITE_SCOPE, e
                     ));
                 } else {
@@ -854,7 +916,9 @@ pub fn apply_writes(api: &dyn HardcoverApi, actions: &[PlannedAction]) -> WriteO
                 out.results.push(result_for(false, Some(e.to_string()), None));
             }
         }
+        progress(n + 1, total, "");
     }
+    progress(total, total, "");
     out
 }
 

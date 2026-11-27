@@ -272,7 +272,8 @@ fn test_app_accept_current() {
     app.current_match_index = 0;
     
     app.accept_current();
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    // No API answer for these fuzzy rows: the recommendation is the CSV default Skip
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1);
 }
 
@@ -349,45 +350,37 @@ fn test_app_accept_current_last_match_auto_continues() {
     app.accept_current();
     // Should have automatically continued to Results screen
     assert_eq!(app.screen, Screen::Results);
-    assert_eq!(app.export_rows.len(), 1); // Book should be exported since we kept it
+    // Accepting = accepting the recommendation; with no API answer that is Skip
+    assert!(app.export_rows.is_empty());
 }
 
 #[test]
-fn test_app_accept_all() {
-    let mut app = App::new();
-    app.goodreads_rows = vec![
-        GoodreadsRow {
-            title: Some("Book One".to_string()),
-            author: Some("Author One".to_string()),
-            isbn: "1111111111".to_string(),
-            isbn13: "".to_string(),
-        }
-    ];
-    app.storygraph_rows = vec![
-        StorygraphRow {
-            isbn: "2222222222".to_string(),
-            read_status: "to-read".to_string(),
-            title: Some("Book Two".to_string()),
-            author: Some("Author Two".to_string()),
-        },
-        StorygraphRow {
-            isbn: "3333333333".to_string(),
-            read_status: "to-read".to_string(),
-            title: Some("Book Three".to_string()),
-            author: Some("Author Three".to_string()),
-        }
-    ];
-    app.fuzzy_matches = vec![
-        FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
-        FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
-    ];
-    
-    app.accept_all();
-    // Keeping all matches should continue straight to Results with both books
-    assert_eq!(app.screen, Screen::Results);
-    assert_eq!(app.export_rows.len(), 2);
+fn test_app_accept_all_recommendations() {
+    let mut app = hardcover_app_with_shelf_hit();
+    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 }];
+    // Bulk-accept sets every review item to its recommendation: the API's Skip
+    // for the shelf hit, the CSV default Skip for the fuzzy row (no API answer).
+    app.accept_all_recommendations();
+    assert_eq!(app.screen, Screen::Results, "no planned writes -> straight to results");
+    assert!(app.export_rows.is_empty(), "both rows follow the Skip recommendation");
     assert!(app.fuzzy_matches.is_empty());
     assert!(app.resolutions.is_empty());
+}
+
+#[test]
+fn test_app_accept_current_uses_recommendation() {
+    let mut app = hardcover_app_with_shelf_hit();
+    // two review items so accept_current advances instead of auto-continuing
+    app.api_resolutions.push(shelf_hit_resolution(0, "1111111111"));
+    app.screen = Screen::DuplicateReview;
+    app.current_match_index = 0; // the shelf-hit API item
+    app.accept_current();
+    assert_eq!(app.current_match_index, 1);
+    assert_eq!(
+        app.api_verdicts.get(&0),
+        Some(&DuplicateResolution::SkipStorygraph),
+        "accept = accept the recommendation (Skip here), not unconditionally Keep"
+    );
 }
 
 #[test]
@@ -831,15 +824,15 @@ fn start_write_fake_hardcover(record: std::sync::Arc<std::sync::Mutex<Vec<String
             Err(_) => break,
         };
         let req = String::from_utf8_lossy(&common::read_request(&mut stream)).to_string();
-        let body = if req.contains("update_user_books_by_pk") {
+        let body = if req.contains("update_user_book") {
             record.lock().unwrap().push(req.clone());
-            r#"{"data":{"update_user_books_by_pk":{"id":7}}}"#.to_string()
-        } else if req.contains("delete_user_books_by_pk") {
+            r#"{"data":{"update_user_book":{"id":7}}}"#.to_string()
+        } else if req.contains("delete_user_book") {
             record.lock().unwrap().push(req.clone());
-            r#"{"data":{"delete_user_books_by_pk":{"id":8}}}"#.to_string()
-        } else if req.contains("insert_user_books_one") {
+            r#"{"data":{"delete_user_book":{"id":8}}}"#.to_string()
+        } else if req.contains("insert_user_book") {
             record.lock().unwrap().push(req.clone());
-            r#"{"data":{"insert_user_books_one":{"id":9001}}}"#.to_string()
+            r#"{"data":{"insert_user_book":{"id":9001}}}"#.to_string()
         } else {
             r#"{"data":{}}"#.to_string()
         };
@@ -855,6 +848,17 @@ fn start_write_fake_hardcover(record: std::sync::Arc<std::sync::Mutex<Vec<String
     format!("http://{}/v1/graphql", addr)
 }
 
+/// Drive the write-application worker to completion (the TUI main loop does
+/// this via poll_writes_result; tests do it inline).
+fn drive_writes(app: &mut App) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.writes_pending && std::time::Instant::now() < deadline {
+        app.poll_writes_result();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!app.writes_pending, "write worker never finished");
+}
+
 fn app_with_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = hardcover_app_with_shelf_hit();
     app.api_resolutions = vec![shelf_hit_resolution_with_plan(1, "2222222222")];
@@ -866,11 +870,11 @@ fn app_with_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
 }
 
 #[test]
-fn test_plan_action_defaults_switch_selected_delete_not() {
+fn test_plan_action_defaults_all_selected() {
     let (app, _rec) = app_with_plan();
     let r = &app.api_resolutions[0];
-    assert!(app.plan_action_selected(1, 0, &r.plan[0]), "switch pre-selected");
-    assert!(!app.plan_action_selected(1, 1, &r.plan[1]), "delete opt-in (destructive)");
+    assert!(app.plan_action_selected(1, 0, &r.plan[0]), "switch selected by default");
+    assert!(app.plan_action_selected(1, 1, &r.plan[1]), "delete selected by default (dedup is default-on; the preview screen gates it)");
 }
 
 #[test]
@@ -878,50 +882,91 @@ fn test_toggle_plan_actions_by_kind() {
     let (mut app, _rec) = app_with_plan();
     app.screen = Screen::DuplicateReview;
     app.current_match_index = 0; // the shelf-hit item (no fuzzy matches)
-    app.toggle_plan_actions(PlanKind::Delete);
     let plan = app.api_resolutions[0].plan.clone();
-    assert!(app.plan_action_selected(1, 1, &plan[1]), "delete toggled on");
+    assert!(app.plan_action_selected(1, 1, &plan[1]), "delete selected by default");
+    app.toggle_plan_actions(PlanKind::Delete);
+    assert!(!app.plan_action_selected(1, 1, &plan[1]), "delete toggled off");
     assert!(app.plan_action_selected(1, 0, &plan[0]), "switch untouched");
     app.toggle_plan_actions(PlanKind::Switch);
     assert!(!app.plan_action_selected(1, 0, &plan[0]), "switch toggled off");
 }
 
 #[test]
-fn test_apply_resolutions_applies_selected_writes_before_export() {
+fn test_apply_resolutions_goes_to_preview_then_applies_writes_on_confirm() {
     let (mut app, rec) = app_with_plan();
     app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::PlanPreview, "selected writes stop at the what-will-happen screen");
+    assert!(rec.lock().unwrap().is_empty(), "nothing applied before confirmation");
+    assert_eq!(app.selected_planned_actions().len(), 2, "switch + delete selected by default");
+
+    app.confirm_plan_preview();
+    assert_eq!(app.screen, Screen::ApplyingWrites, "confirming starts the background apply instead of freezing");
+    assert!(app.writes_pending);
+    drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
-    // switch applied, delete not selected by default -> not attempted
+    // switch + delete are both default-on now: both applied
     let summary = app.write_summary.as_deref().unwrap_or("");
-    assert!(summary.contains("1 applied"), "summary: {}", summary);
-    assert!(summary.contains("1 skipped"), "unselected delete not attempted: {}", summary);
+    assert!(summary.contains("2 applied"), "summary: {}", summary);
     let reqs = rec.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 1, "only the switch mutation was sent: {:?}", reqs.len());
-    assert!(reqs[0].contains("update_user_books_by_pk"), "switch mutation sent");
-    assert!(reqs[0].contains("\"edition\": 200"), "targets the Storygraph-ISBN edition 200: {}", reqs[0]);
+    assert_eq!(reqs.len(), 2, "switch + delete mutations sent: {:?}", reqs.len());
+    assert!(reqs.iter().any(|r| r.contains("update_user_book")), "switch mutation sent");
+    assert!(reqs.iter().any(|r| r.contains("delete_user_book")), "delete mutation sent");
+    assert!(reqs.iter().any(|r| r.contains("\"edition\": 200")), "targets the Storygraph-ISBN edition 200");
     // the switched row stays out of the export
     assert!(app.export_rows.is_empty(), "shelf-hit row skipped from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
 #[test]
-fn test_apply_resolutions_delete_only_when_toggled_on() {
+fn test_preview_back_returns_to_review_without_applying() {
     let (mut app, rec) = app_with_plan();
-    app.plan_verdicts.insert(PlanKey { sg_index: 1, action_idx: 1 }, true); // opt into the dedup delete
+    app.screen = Screen::DuplicateReview;
     app.apply_resolutions_and_continue();
-    let summary = app.write_summary.as_deref().unwrap_or("");
-    assert!(summary.contains("2 applied"), "switch + delete applied: {}", summary);
-    let reqs = rec.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 2);
-    assert!(reqs.iter().any(|r| r.contains("delete_user_books_by_pk")), "delete sent after opt-in: {:?}", reqs.iter().map(|r| r.len()).collect::<Vec<_>>());
+    assert_eq!(app.screen, Screen::PlanPreview);
+    app.back_from_preview();
+    assert_eq!(app.screen, Screen::DuplicateReview, "back keeps the review state for adjusting");
+    assert!(!app.fuzzy_matches.is_empty() || !app.api_resolutions.is_empty(), "review state preserved");
+    assert!(rec.lock().unwrap().is_empty(), "no writes applied");
 }
 
 #[test]
-fn test_apply_resolutions_no_writes_when_verdict_keep() {
+fn test_apply_resolutions_delete_skipped_when_dedup_opted_out() {
+    let (mut app, rec) = app_with_plan();
+    app.toggle_dedup(); // global opt-out: destructive deletes off (default on)
+    assert!(!app.dedup_enabled);
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::PlanPreview, "switch still selected");
+    assert_eq!(app.selected_planned_actions().len(), 1, "only the switch remains");
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
+    let reqs = rec.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert!(reqs[0].contains("update_user_book"), "switch sent, delete not: {:?}", reqs.len());
+    assert!(!reqs.iter().any(|r| r.contains("delete_user_book")));
+}
+
+#[test]
+fn test_apply_resolutions_no_writes_when_writes_opted_out() {
+    let (mut app, rec) = app_with_plan();
+    app.toggle_writes(); // global opt-out for all API writes
+    app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::Results, "no selected writes -> no preview, straight to results");
+    assert!(rec.lock().unwrap().is_empty(), "no mutations sent");
+    assert!(app.write_summary.is_none());
+}
+
+#[test]
+fn test_apply_resolutions_writes_apply_even_when_verdict_overridden_to_keep() {
+    // The verdict gate is gone: recommendation and export verdict are one
+    // decision; overriding a row to Keep exports it AND still applies the
+    // selected plan (visible on the preview screen).
     let (mut app, rec) = app_with_plan();
     app.api_verdicts.insert(0, DuplicateResolution::KeepBoth); // user overrides: export it
     app.apply_resolutions_and_continue();
-    assert!(rec.lock().unwrap().is_empty(), "kept rows get no shelf writes");
-    assert!(app.write_summary.is_none());
+    assert_eq!(app.screen, Screen::PlanPreview);
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
+    assert_eq!(app.screen, Screen::Results);
+    assert!(!rec.lock().unwrap().is_empty(), "selected writes still applied — no silent drop");
     assert_eq!(app.export_rows.len(), 1, "row exported when verdict is Keep");
 }
 
@@ -979,12 +1024,16 @@ fn test_add_plan_is_a_review_item_and_default_selected() {
 fn test_apply_resolutions_adds_via_api_and_excludes_from_export() {
     let (mut app, rec) = app_with_add_plan();
     app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::PlanPreview, "the selected add stops at the preview");
+    assert!(rec.lock().unwrap().is_empty(), "no insert before confirmation");
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
     let summary = app.write_summary.as_deref().unwrap_or("");
     assert!(summary.contains("1 applied"), "summary: {}", summary);
     let reqs = rec.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
-    assert!(reqs[0].contains("insert_user_books_one"), "insert sent: {}", reqs[0]);
+    assert!(reqs[0].contains("insert_user_book"), "insert sent: {}", reqs[0]);
     assert!(!reqs[0].contains("9001"), "request, not response");
     // Book Two was added via API -> excluded from the CSV export (Book One is in the CSV)
     assert!(app.export_rows.is_empty(), "added row excluded from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
@@ -1042,9 +1091,12 @@ fn test_apply_resolutions_add_row_verdict_does_not_leak_into_shelf_hit() {
     app.set_resolution_at(0, DuplicateResolution::KeepBoth);
     app.set_resolution_at(1, DuplicateResolution::SkipStorygraph);
     app.apply_resolutions_and_continue();
+    assert_eq!(app.screen, Screen::PlanPreview, "the add is selected -> preview first");
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
     let reqs = rec.lock().unwrap().clone();
-    assert!(reqs.iter().any(|r| r.contains("insert_user_books_one")), "the add was applied");
+    assert!(reqs.iter().any(|r| r.contains("insert_user_book")), "the add was applied");
     // Book Three excluded (added via API); Book Two excluded by its OWN Skip verdict
     assert!(
         app.export_rows.is_empty(),
@@ -1060,6 +1112,8 @@ fn test_apply_resolutions_add_skip_verdict_does_not_drop_shelf_hit() {
     app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
     app.set_resolution_at(1, DuplicateResolution::KeepBoth);
     app.apply_resolutions_and_continue();
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
     // the shelf hit keeps its own Keep verdict -> Book Two is exported;
     // Book Three is still excluded (the add applied — adds are gated by their
     // own toggle, not by the row verdict)
@@ -1074,6 +1128,8 @@ fn test_apply_resolutions_shelf_hit_first_still_aligned() {
     app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
     app.set_resolution_at(1, DuplicateResolution::KeepBoth);
     app.apply_resolutions_and_continue();
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
     assert!(app.export_rows.is_empty(), "shelf hit skipped, add applied: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
@@ -1128,6 +1184,8 @@ fn test_apply_resolutions_mixed_fuzzy_adds_shelf_hits_each_row_gets_own_verdict(
     app.set_resolution_at(3, DuplicateResolution::KeepBoth);       // add Book Six
     app.set_resolution_at(4, DuplicateResolution::KeepBoth);       // shelf hit Book Four: keep
     app.apply_resolutions_and_continue();
+    app.confirm_plan_preview();
+    drive_writes(&mut app);
 
     let titles: Vec<_> = app.export_rows.iter().map(|r| r.title.clone()).collect();
     assert_eq!(
@@ -1136,6 +1194,23 @@ fn test_apply_resolutions_mixed_fuzzy_adds_shelf_hits_each_row_gets_own_verdict(
         "shelf hit kept + fuzzy kept exported; skipped shelf hit and both added rows excluded: {:?}",
         titles
     );
-    let inserts = record.lock().unwrap().iter().filter(|r| r.contains("insert_user_books_one")).count();
+    let inserts = record.lock().unwrap().iter().filter(|r| r.contains("insert_user_book")).count();
     assert_eq!(inserts, 2, "both adds applied: {} inserts", inserts);
+}
+
+#[test]
+fn test_cancel_writes_finishes_current_and_skips_rest() {
+    let (mut app, rec) = app_with_plan();
+    app.apply_resolutions_and_continue();
+    app.confirm_plan_preview();
+    assert_eq!(app.screen, Screen::ApplyingWrites);
+    // cancel immediately: the worker may have sent the first write already,
+    // but no more than one mutation may reach the server
+    app.cancel_writes();
+    drive_writes(&mut app);
+    assert_eq!(app.screen, Screen::Results);
+    let reqs = rec.lock().unwrap().clone();
+    assert!(reqs.len() <= 1, "at most the in-flight write was sent: {:?}", reqs.len());
+    let summary = app.write_summary.as_deref().unwrap_or("");
+    assert!(summary.contains("skipped"), "cancelled actions show as skipped: {}", summary);
 }

@@ -255,6 +255,8 @@ fn tui_mode() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Apply the API fallback outcome whenever the worker finishes
         app.poll_api_result();
+        // Same for the write-application worker (ApplyingWrites progress screen)
+        app.poll_writes_result();
     }
     
     disable_raw_mode()?;
@@ -269,14 +271,16 @@ fn print_usage() -> ! {
     eprintln!("       sg_to_gd <target_file> <storygraph_file> (defaults to Goodreads mode)");
     eprintln!("       sg_to_gd            (interactive TUI mode)");
     eprintln!();
-    eprintln!("Hardcover mode: when HARDCOVER_API_TOKEN is set (env or .env), ISBNs not found in the");
-    eprintln!("Hardcover CSV are resolved against the Hardcover API (scopes: read:me, read:library,");
-    eprintln!("read:catalog). With the additional write:library scope, shelf entries found under a");
-    eprintln!("different edition are switched to the Storygraph edition, --dedup also removes");
-    eprintln!("duplicate shelf entries, and --add-via-api adds catalog-found books to Want to Read");
-    eprintln!("directly (they are then excluded from the CSV export). --no-api forces CSV-only;");
-    eprintln!("--no-write disables all writes; --audit-log writes the API resolutions and applied");
-    eprintln!("writes to a CSV.");
+    eprintln!("Hardcover mode aims for a canonical shelf: one entry per book, on the edition Storygraph");
+    eprintln!("tracks. When HARDCOVER_API_TOKEN is set (env or .env), every Storygraph row is resolved");
+    eprintln!("against the Hardcover API (scopes: read:me, read:library, read:catalog) and your live");
+    eprintln!("shelf: books already on a shelf are left out of the CSV export, entries on a different");
+    eprintln!("edition are switched to the Storygraph edition (status/rating/review kept), duplicate");
+    eprintln!("shelf entries are removed with --dedup, and --add-via-api adds catalog-found books to");
+    eprintln!("Want to Read directly (they are then excluded from the CSV export). --no-api forces");
+    eprintln!("CSV-only; --no-write disables all writes; --audit-log writes the API resolutions and");
+    eprintln!("applied writes to a CSV. Without a token the run is CSV-only: no shelf check, switches,");
+    eprintln!("dedup, or adds. In the TUI press ? for the same explanation on screen.");
     std::process::exit(1);
 }
 

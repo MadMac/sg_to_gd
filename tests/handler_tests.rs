@@ -3,6 +3,8 @@ use sg_to_gd::handler::*;
 use crossterm::event::KeyCode;
 use sg_to_gd::utils::*;
 
+mod common;
+
 // ============================================================================
 // Helper function to create a fresh app for each test
 // ============================================================================
@@ -153,7 +155,8 @@ fn test_handle_key_enter_accepts_match() {
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Enter);
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    // accept = accept the recommendation; no API answer -> CSV default Skip
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1);
 }
 
@@ -313,7 +316,8 @@ fn test_handle_key_y_accepts_match() {
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('y'));
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
+    // accept = accept the recommendation; no API answer -> CSV default Skip
+    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1); // Moves to next
 }
 
@@ -372,9 +376,9 @@ fn test_handle_key_a_accepts_all() {
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('a'));
-    // Accepting all continues straight to Results with the books kept
+    // Accept-all = accept all recommendations; no API answers -> CSV default Skip
     assert_eq!(app.screen, Screen::Results);
-    assert_eq!(app.export_rows.len(), 2);
+    assert!(app.export_rows.is_empty());
     assert!(app.resolutions.is_empty());
 }
 
@@ -484,9 +488,9 @@ fn test_handle_key_e_and_d_toggle_plan_actions_on_review() {
         ],
     }];
     app.current_match_index = 0;
-    // defaults: switch on, delete off
+    // defaults: switch and delete both on (dedup is default-on)
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 1 }) == Some(&true), "d toggles the delete on");
+    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 1 }) == Some(&false), "d toggles the delete off");
     handle_key(&mut app, KeyCode::Char('e'));
     assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "e toggles the switch off");
 }
@@ -528,4 +532,163 @@ fn test_handle_key_x_toggles_add_action_on_review() {
     assert!(app.plan_action_selected(0, 0, &plan[0]));
     handle_key(&mut app, KeyCode::Char('x'));
     assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "x toggles the add off");
+}
+
+// ============================================================================
+// Help overlay (?), run-option toggles (w/d on file selection), preview keys
+// ============================================================================
+
+#[test]
+fn test_handle_key_question_mark_toggles_help() {
+    let mut app = create_test_app();
+    assert!(!app.show_help);
+    handle_key(&mut app, KeyCode::Char('?'));
+    assert!(app.show_help);
+    handle_key(&mut app, KeyCode::Char('?'));
+    assert!(!app.show_help);
+    // Esc closes the overlay instead of navigating
+    handle_key(&mut app, KeyCode::Char('?'));
+    handle_key(&mut app, KeyCode::Esc);
+    assert!(!app.show_help);
+}
+
+#[test]
+fn test_handle_key_w_and_d_toggle_run_options_on_file_selection() {
+    let mut app = create_test_app();
+    app.screen = Screen::FileSelection;
+    assert!(app.writes_enabled && app.dedup_enabled);
+    handle_key(&mut app, KeyCode::Char('w'));
+    assert!(!app.writes_enabled, "w opts out of all writes");
+    assert!(app.dedup_enabled);
+    handle_key(&mut app, KeyCode::Char('d'));
+    assert!(!app.dedup_enabled, "d opts out of dedup deletes");
+    assert!(!app.writes_enabled);
+}
+
+#[test]
+fn test_handle_key_preview_confirm_and_back() {
+    use sg_to_gd::resolve::*;
+    let mut app = create_test_app();
+    app.target = Target::Hardcover;
+    app.screen = Screen::PlanPreview;
+    app.api_ran = true;
+    app.api_resolutions = vec![ApiResolution {
+        sg_index: 0,
+        isbn: "2222222222".to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+        kind: ResolutionKind::ShelfHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::SkipStorygraph,
+        evidence: "shelf hit".to_string(),
+        book_id: Some(42),
+        book_slug: None,
+        edition_id: Some(100),
+        shelf_status_id: Some(3),
+        link: None,
+        plan: vec![PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "t".to_string() }],
+    }];
+    app.storygraph_rows = vec![StorygraphRow {
+        isbn: "2222222222".to_string(),
+        read_status: "to-read".to_string(),
+        title: Some("Book Two".to_string()),
+        author: Some("Author Two".to_string()),
+    }];
+    app.storygraph_raw_indices = vec![0];
+    app.hardcover_rows = vec![HardcoverRow {
+        title: Some("Book One".to_string()),
+        author: Some("Author One".to_string()),
+        isbn: "1111111111".to_string(),
+        isbn13: String::new(),
+    }];
+    // local fake API so no real network call happens (a .env token may exist)
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || loop {
+        use std::io::Write;
+        let (mut stream, _) = match listener.accept() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let _ = common::read_request(&mut stream);
+        let body = r#"{"data":{"update_user_book":{"id":7,"error":null}}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        if stream.write_all(resp.as_bytes()).is_err() {
+            break;
+        }
+    });
+    app.api_override = Some(("test-token".to_string(), format!("http://{}/v1/graphql", addr)));
+
+    // b goes back to the review without applying
+    handle_key(&mut app, KeyCode::Char('b'));
+    assert_eq!(app.screen, Screen::DuplicateReview);
+    // c on the review moves to the preview (a write is selected)
+    handle_key(&mut app, KeyCode::Char('c'));
+    assert_eq!(app.screen, Screen::PlanPreview);
+    // Enter on the preview starts the background apply (progress screen, no freeze)
+    handle_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.screen, Screen::ApplyingWrites);
+    assert!(app.writes_pending);
+    // the main loop polls the worker; when done we land on Results
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while app.writes_pending && std::time::Instant::now() < deadline {
+        app.poll_writes_result();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(app.screen, Screen::Results);
+}
+
+#[test]
+fn test_handle_key_esc_cancels_applying_writes_without_quitting() {
+    let mut app = create_test_app();
+    app.target = Target::Hardcover;
+    app.screen = Screen::ApplyingWrites;
+    app.writes_pending = true;
+    app.writes_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    handle_key(&mut app, KeyCode::Esc);
+    assert!(app.running, "Esc cancels the apply instead of quitting mid-run");
+    assert!(app.writes_cancel.as_ref().unwrap().load(std::sync::atomic::Ordering::Relaxed), "cancel flag set: in-flight write finishes, rest skipped");
+    handle_key(&mut app, KeyCode::Char('q'));
+    assert!(app.running, "q also cancels here, not quits");
+}
+
+#[test]
+fn test_handle_key_up_down_scrolls_plan_preview() {
+    use sg_to_gd::resolve::*;
+    let mut app = create_test_app();
+    app.target = Target::Hardcover;
+    app.screen = Screen::PlanPreview;
+    app.api_ran = true;
+    let mk = |i: usize| ApiResolution {
+        sg_index: i,
+        isbn: format!("isbn{}", i),
+        title: Some(format!("Book {}", i)),
+        author: None,
+        kind: ResolutionKind::CatalogHit,
+        ambiguous: false,
+        suggestion: DuplicateResolution::KeepBoth,
+        evidence: "catalog hit".to_string(),
+        book_id: Some(100 + i as i64),
+        book_slug: None,
+        edition_id: Some(200),
+        shelf_status_id: None,
+        link: None,
+        plan: vec![PlanAction::Add { book_id: 100 + i as i64, edition_id: 200, label: "l".to_string() }],
+    };
+    app.api_resolutions = vec![mk(0), mk(1), mk(2)];
+    assert_eq!(app.preview_scroll, 0);
+    handle_key(&mut app, KeyCode::Down);
+    handle_key(&mut app, KeyCode::Down);
+    assert_eq!(app.preview_scroll, 2);
+    handle_key(&mut app, KeyCode::Down);
+    assert_eq!(app.preview_scroll, 2, "clamped at the item count");
+    handle_key(&mut app, KeyCode::Up);
+    assert_eq!(app.preview_scroll, 1);
+    handle_key(&mut app, KeyCode::Up);
+    handle_key(&mut app, KeyCode::Up);
+    assert_eq!(app.preview_scroll, 0, "clamped at zero");
 }

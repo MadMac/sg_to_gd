@@ -47,3 +47,7 @@ _Avoid_: edition change (ambiguous), CSV edition edit
 **API add**:
 Creating a new Shelf entry (Want to Read) via the API (`insert_user_books_one`, needs `write:library`) for a Book the catalog resolved but that is not on any shelf yet. Distinct from an edition switch, which modifies an existing entry.
 _Avoid_: import, CSV add, shelf insert
+
+**Canonical shelf**:
+The end state a Hardcover sync aims for: one Shelf entry per Book, pointing at the catalog Edition carrying the Storygraph row's ISBN — no duplicate entries, no wrong-edition entries.
+_Avoid_: clean library, deduplicated shelf

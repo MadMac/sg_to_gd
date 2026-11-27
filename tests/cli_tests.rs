@@ -365,7 +365,7 @@ const EDITIONS_SWITCH: &str = r#"{"data":{"editions":[{"id":200,"book_id":42,"ti
 const USER_BOOKS_ONE: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
 const USER_BOOKS_TWO: &str = r#"{"data":{"me":[{"user_books":[{"id":7,"book_id":42,"edition_id":100,"status_id":3,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}},{"id":8,"book_id":42,"edition_id":100,"status_id":1,"has_review":false,"rating":null,"updated_at":null,"book":{"title":"Book Two","slug":"book-two"},"edition":{"id":100,"isbn_10":"9781111111111","isbn_13":""}}]}]}}"#;
 const BOOKS_DETAILS: &str = r#"{"data":{"books":[{"id":42,"title":"Book Two","slug":"book-two","cached_default_edition_id":200,"contributions":[],"editions":[{"id":200,"book_id":42,"title":"Book Two","isbn_10":"0987654321","isbn_13":"","edition_format":"Paperback","state":"linked"}]}]}}"#;
-const MUTATION_OK: &str = r#"{"data":{"update_user_books_by_pk":{"id":7},"delete_user_books_by_pk":{"id":8},"insert_user_books_one":{"id":9001}}}"#;
+const MUTATION_OK: &str = r#"{"data":{"update_user_book":{"id":7},"delete_user_book":{"id":8},"insert_user_book":{"id":9001}}}"#;
 const USER_BOOKS_EMPTY: &str = r#"{"data":{"me":[{"user_books":[]}]}}"#;
 
 type Recorder = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
@@ -373,9 +373,9 @@ type Recorder = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// One router for all write tests: records mutations, serves the switch fixtures.
 fn make_write_router(record: Recorder, user_books: &'static str) -> impl Fn(&str) -> String + Send + 'static {
     move |req: &str| {
-        if req.contains("update_user_books_by_pk")
-            || req.contains("delete_user_books_by_pk")
-            || req.contains("insert_user_books_one")
+        if req.contains("update_user_book")
+            || req.contains("delete_user_book")
+            || req.contains("insert_user_book")
         {
             record.lock().unwrap().push(req.to_string());
             return MUTATION_OK.to_string();
@@ -433,7 +433,7 @@ fn test_cli_hardcover_edition_switch_applied_and_audited() {
     // the switch mutation was sent, targeting edition 200 (the Storygraph-ISBN edition)
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1, "one mutation: {:?}", reqs.len());
-    assert!(reqs[0].contains("update_user_books_by_pk"));
+    assert!(reqs[0].contains("update_user_book"));
     assert!(reqs[0].contains("200"), "variables carry target edition: {}", reqs[0]);
 
     // the switched row stays out of the export
@@ -478,7 +478,7 @@ fn test_cli_hardcover_dedup_requires_flag() {
     {
         let reqs = record.lock().unwrap().clone();
         assert_eq!(reqs.len(), 1, "no delete without --dedup");
-        assert!(reqs[0].contains("update_user_books_by_pk"));
+        assert!(reqs[0].contains("update_user_book"));
     }
 
     // with --dedup: switch + delete both applied
@@ -493,7 +493,7 @@ fn test_cli_hardcover_dedup_requires_flag() {
     assert!(stdout.contains("API writes: 2 applied (0 added via API), 0 failed"), "stdout: {}", stdout);
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2);
-    assert!(reqs.iter().any(|r| r.contains("delete_user_books_by_pk")), "delete sent with --dedup");
+    assert!(reqs.iter().any(|r| r.contains("delete_user_book")), "delete sent with --dedup");
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn test_cli_hardcover_readonly_token_warns_but_exits_zero_and_exports() {
     let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let base = make_write_router(record.clone(), USER_BOOKS_ONE);
     let endpoint = start_fake_hardcover_status(move |req: &str| {
-        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+        if req.contains("update_user_book") || req.contains("delete_user_book") {
             return (
                 403,
                 r#"{"errors":[{"message":"insufficient_scope","extensions":{"scope":"write:library"}}]}"#.to_string(),
@@ -526,7 +526,7 @@ fn test_cli_hardcover_all_writes_fail_exits_nonzero_but_exports() {
     let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let base = make_write_router(record.clone(), USER_BOOKS_ONE);
     let endpoint = start_fake_hardcover_status(move |req: &str| {
-        if req.contains("update_user_books_by_pk") || req.contains("delete_user_books_by_pk") {
+        if req.contains("update_user_book") || req.contains("delete_user_book") {
             return (500, r#"{"errors":[{"message":"boom"}]}"#.to_string());
         }
         (200, base(req))
@@ -566,7 +566,7 @@ fn test_cli_add_via_api_inserts_and_excludes_from_export() {
 
     let reqs = record.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1, "one insert: {:?}", reqs.len());
-    assert!(reqs[0].contains("insert_user_books_one"));
+    assert!(reqs[0].contains("insert_user_book"));
     assert!(reqs[0].contains("42") && reqs[0].contains("200"), "book 42, edition 200: {}", reqs[0]);
 
     // added row excluded from the CSV export (only Book Three was in the CSV anyway)
@@ -600,7 +600,7 @@ fn test_cli_add_via_api_failed_insert_stays_in_export_and_exits_nonzero() {
     let record: Recorder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let base = make_write_router(record.clone(), USER_BOOKS_EMPTY);
     let endpoint = start_fake_hardcover_status(move |req: &str| {
-        if req.contains("insert_user_books_one") {
+        if req.contains("insert_user_book") {
             return (500, r#"{"errors":[{"message":"boom"}]}"#.to_string());
         }
         (200, base(req))

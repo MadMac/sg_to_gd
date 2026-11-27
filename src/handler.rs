@@ -2,6 +2,21 @@ use crossterm::event::KeyCode;
 use crate::app::{App, Screen};
 
 pub fn handle_key(app: &mut App, key: KeyCode) {
+    // The help overlay is modal-ish: ? toggles it, Esc closes it first.
+    if key == KeyCode::Char('?') {
+        app.toggle_help();
+        return;
+    }
+    if app.show_help && key == KeyCode::Esc {
+        app.show_help = false;
+        return;
+    }
+    // While writes are being applied, Esc/q cancel cooperatively (the in-flight
+    // write finishes, the rest are skipped) instead of quitting mid-run.
+    if app.screen == Screen::ApplyingWrites && (key == KeyCode::Esc || key == KeyCode::Char('q')) {
+        app.cancel_writes();
+        return;
+    }
     match key {
         KeyCode::Esc => {
             if app.screen == Screen::Error {
@@ -30,6 +45,8 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('b') => {
             if app.screen == Screen::Results || app.screen == Screen::FileSelection {
                 app.go_back();
+            } else if app.screen == Screen::PlanPreview {
+                app.back_from_preview();
             }
         }
         KeyCode::Char('t') => {
@@ -37,14 +54,21 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 app.toggle_api_fallback();
             }
         }
+        KeyCode::Char('d') => {
+            match app.screen {
+                Screen::FileSelection => app.toggle_dedup(),
+                Screen::DuplicateReview => app.toggle_plan_actions(crate::resolve::PlanKind::Delete),
+                _ => {}
+            }
+        }
+        KeyCode::Char('w') => {
+            if app.screen == Screen::FileSelection {
+                app.toggle_writes();
+            }
+        }
         KeyCode::Char('e') => {
             if app.screen == Screen::DuplicateReview {
                 app.toggle_plan_actions(crate::resolve::PlanKind::Switch);
-            }
-        }
-        KeyCode::Char('d') => {
-            if app.screen == Screen::DuplicateReview {
-                app.toggle_plan_actions(crate::resolve::PlanKind::Delete);
             }
         }
         KeyCode::Char('x') => {
@@ -69,6 +93,12 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 Screen::DuplicateReview => {
                     app.accept_current();
                 }
+                Screen::PlanPreview => {
+                    app.confirm_plan_preview();
+                }
+                Screen::ApplyingWrites => {
+                    // writes are applied on the worker; nothing to do on Enter
+                }
                 Screen::Error => {
                     app.clear_error();
                 }
@@ -79,6 +109,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 Screen::ModeSelection => app.move_mode_selection_down(),
                 Screen::FileSelection | Screen::Results => app.move_selection_down(),
                 Screen::DuplicateReview => app.next_match(),
+                Screen::PlanPreview => app.preview_scroll_down(),
                 _ => {}
             }
         }
@@ -87,6 +118,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
                 Screen::ModeSelection => app.move_mode_selection_up(),
                 Screen::FileSelection | Screen::Results => app.move_selection_up(),
                 Screen::DuplicateReview => app.previous_match(),
+                Screen::PlanPreview => app.preview_scroll_up(),
                 _ => {}
             }
         }
@@ -112,7 +144,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Char('a') => {
             if app.screen == Screen::DuplicateReview {
-                app.accept_all();
+                app.accept_all_recommendations();
             }
         }
         KeyCode::Char('s') => {
@@ -128,8 +160,10 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
             }
         }
         KeyCode::Char('c') => {
-            if app.screen == Screen::DuplicateReview {
-                app.apply_resolutions_and_continue();
+            match app.screen {
+                Screen::DuplicateReview => app.apply_resolutions_and_continue(),
+                Screen::PlanPreview => app.confirm_plan_preview(),
+                _ => {}
             }
         }
         _ => {}

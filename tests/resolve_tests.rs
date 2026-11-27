@@ -184,15 +184,80 @@ fn hit(book_id: i64, title: &str, authors: &[&str], isbns: &[&str]) -> BookSearc
 // ============================================================================
 
 #[test]
-fn test_no_isbn_misses_means_no_api_calls() {
-    let api = FakeApi::new();
+fn test_matched_isbn_still_checks_live_shelf() {
+    // The Storygraph ISBN is in the Hardcover CSV, but every row is resolved:
+    // the live shelf is fetched once and the book is checked against it.
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(100, 42, "9780306406157")];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "9780306406157")];
     let hc = vec![hc_row("", "9780306406157")];
     let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
     let outcome = resolve(&api, &hc, &sg, &[]);
-    assert!(outcome.resolutions.is_empty());
-    assert!(outcome.skip_sg_indices.is_empty());
+    assert!(api.calls().iter().any(|c| c == "my_user_books"), "shelf is fetched even with zero ISBN misses: {:?}", api.calls());
+    assert_eq!(outcome.resolutions.len(), 1, "the matched row gets a resolution too");
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert_eq!(r.suggestion, DuplicateResolution::SkipStorygraph);
+    assert_eq!(outcome.skip_sg_indices, vec![0]);
+    assert!(r.plan.is_empty(), "already on the right edition, single entry: no write");
     assert!(outcome.warnings.is_empty());
-    assert!(api.calls().is_empty(), "lazy: shelf must not be fetched when there are no triggers");
+}
+
+#[test]
+fn test_matched_isbn_wrong_edition_plans_switch() {
+    // ISBN matches the CSV, but the live shelf entry points at a different
+    // edition than the one carrying the Storygraph ISBN: plan a switch.
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    api.user_books = vec![user_book(7, 42, 100, STATUS_READ, "1111111111111")];
+    let hc = vec![hc_row("", "9780306406157")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert_eq!(r.plan.len(), 1);
+    assert!(
+        matches!(&r.plan[0], PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, .. }),
+        "switch planned for the CSV-matched row: {:?}", r.plan
+    );
+}
+
+#[test]
+fn test_matched_isbn_duplicate_shelf_entries_plans_delete() {
+    // ISBN matches the CSV and the book has two shelf entries: the duplicate is
+    // still collapsed even though the row needed no ISBN-miss resolution.
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(200, 42, "9780306406157")];
+    api.user_books = vec![
+        user_book(7, 42, 100, STATUS_READ, "1111111111111"),
+        user_book(8, 42, 200, STATUS_READ, "9780306406157"),
+    ];
+    let hc = vec![hc_row("", "9780306406157")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::ShelfHit);
+    assert_eq!(
+        r.plan,
+        vec![PlanAction::DeleteDuplicate { user_book_id: 7, edition_id: 100 }],
+        "entry already on the target edition survives; the other is deleted: {:?}", r.plan
+    );
+}
+
+#[test]
+fn test_matched_isbn_not_on_live_shelf_is_catalog_hit_with_add() {
+    // Stale CSV: the ISBN is in the export but the book is not on the live
+    // shelf — the row is kept (it really is missing) and an add is planned.
+    let mut api = FakeApi::new();
+    api.editions = vec![edition(100, 42, "9780306406157")];
+    let hc = vec![hc_row("", "9780306406157")];
+    let sg = vec![sg_row("9780306406157", "The Book", "A. Author")];
+    let outcome = resolve(&api, &hc, &sg, &[]);
+    let r = &outcome.resolutions[0];
+    assert_eq!(r.kind, ResolutionKind::CatalogHit);
+    assert_eq!(r.suggestion, DuplicateResolution::KeepBoth);
+    assert!(outcome.skip_sg_indices.is_empty());
+    assert!(matches!(&r.plan[0], PlanAction::Add { book_id: 42, edition_id: 100, .. }), "add planned: {:?}", r.plan);
 }
 
 #[test]
@@ -785,4 +850,88 @@ fn test_describe_includes_from_link_and_delete_data_loss_note() {
     let dd = del.describe();
     assert!(dd.contains("rating/review"), "delete evidence states the data loss: {}", dd);
     assert!(dd.contains("journal survives"), "{}", dd);
+}
+
+#[test]
+fn test_describe_short_has_no_links_for_preview_rows() {
+    let actions = vec![
+        PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "Book — Hardcover".to_string() },
+        PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
+        PlanAction::Add { book_id: 42, edition_id: 200, label: "Book — Paperback".to_string() },
+    ];
+    for a in &actions {
+        let short = a.describe_short();
+        assert!(!short.contains("http"), "preview rows must not carry links: {}", short);
+        assert!(!short.contains("hardcover.app"), "preview rows must not carry links: {}", short);
+        // the full describe keeps the permanent links for the audit log
+        assert!(a.describe().contains("hardcover.app"), "audit text keeps links: {}", a.describe());
+    }
+    assert!(actions[0].describe_short().contains("switch edition of shelf entry 7"));
+    assert!(actions[1].describe_short().contains("delete duplicate shelf entry 8"));
+    assert!(actions[2].describe_short().contains("add to Want to Read: book 42"));
+}
+
+#[test]
+fn test_apply_writes_unsupported_operation_disables_rest_of_run() {
+    // Real-world shape: Hardcover answers 403 {"error":"unsupported_operation",
+    // "error_description":"Not available to API token"} when the token has no
+    // write capability — this must disable writes for the run, not fail each.
+    let mut api = FakeApi::new();
+    api.fail_writes = Some(ApiError::new(
+        r#"HTTP 403: {"error":"unsupported_operation","error_description":"Not available to API token"}"#,
+        Some(403),
+    ));
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true, true);
+    let wo = apply_writes(&api, &planned);
+    assert_eq!(wo.attempted, 1, "after the token-level 403 no further writes are attempted");
+    assert_eq!(wo.applied, 0);
+    assert_eq!(wo.failed, 1);
+    assert_eq!(wo.skipped, 2);
+    assert!(wo.scope_disabled, "unsupported_operation counts as writes-disabled");
+    assert!(wo.warnings.iter().any(|w| w.contains("write:library")), "warning names the needed scope: {:?}", wo.warnings);
+    assert!(wo.warnings.iter().any(|w| w.contains("disabled for this run")));
+}
+
+#[test]
+fn test_apply_writes_with_progress_reports_monotonic_steps() {
+    let api = FakeApi::new();
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true, true);
+    let events = RefCell::new(Vec::new());
+    let wo = apply_writes_with_progress(&api, &planned, &|done, total, current| {
+        events.borrow_mut().push((done, total, current.to_string()));
+    }, &|| false);
+    assert_eq!(wo.applied, 3);
+    let ev = events.borrow();
+    assert_eq!(ev.last(), Some(&(3, 3, String::new())), "ends at total with no current action: {:?}", *ev);
+    let dones: Vec<usize> = ev.iter().map(|e| e.0).collect();
+    assert!(dones.windows(2).all(|w| w[0] <= w[1]), "monotonic: {:?}", dones);
+    assert!(ev.iter().any(|e| e.2.contains("switch edition")), "current action is reported: {:?}", ev.iter().map(|e| e.2.clone()).collect::<Vec<_>>());
+}
+
+#[test]
+fn test_apply_writes_cancel_stops_after_current_and_skips_rest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let api = FakeApi::new();
+    let outcome = outcome_with_plan();
+    let planned = collect_planned_actions(&outcome, true, true, true); // 3 actions
+    // Cancel once the first action has completed: the progress callback reports
+    // done=1 after it, and the cancel check runs before each subsequent action.
+    let done = AtomicUsize::new(0);
+    let wo = apply_writes_with_progress(
+        &api,
+        &planned,
+        &|d, _t, _c| {
+            done.store(d, Ordering::SeqCst);
+        },
+        &|| done.load(Ordering::SeqCst) >= 1,
+    );
+    assert_eq!(wo.attempted, 1, "only the first action was sent");
+    assert_eq!(wo.applied, 1);
+    assert_eq!(wo.skipped, 2, "the rest are skipped as cancelled");
+    assert!(wo.results[1].error.as_deref().unwrap_or("").contains("cancelled"), "{:?}", wo.results[1]);
+    assert!(wo.results[2].error.as_deref().unwrap_or("").contains("cancelled"));
+    assert_eq!(wo.failed, 0, "cancelled is not a failure");
+    assert_eq!(api.calls().len(), 1, "exactly one mutation reached the API: {:?}", api.calls());
 }

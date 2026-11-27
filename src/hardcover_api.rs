@@ -41,6 +41,19 @@ pub fn is_missing_scope(e: &ApiError, scope: &str) -> bool {
     e.status == Some(403) && e.message.contains(scope)
 }
 
+/// True when the API rejected a write because the token cannot write at all:
+/// either a 403 `insufficient_scope` naming `write:library`, or a 403
+/// `unsupported_operation` ("Not available to API token"). Both mean writes
+/// are disabled for the rest of the run, not just one failed action.
+pub fn is_write_unavailable(e: &ApiError) -> bool {
+    if e.status != Some(403) {
+        return false;
+    }
+    is_missing_scope(e, WRITE_SCOPE)
+        || e.message.contains("unsupported_operation")
+        || e.message.contains("Not available to API token")
+}
+
 pub const MAX_RETRIES_429: u32 = 4;
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
 /// Row cap for the `editions` query per the API docs.
@@ -268,14 +281,14 @@ pub trait HardcoverApi {
     fn book_details(&self, book_id: i64) -> Result<Option<BookDetails>, ApiError>;
     /// All of the authenticated user's shelf entries, all statuses, paged.
     fn my_user_books(&self) -> Result<Vec<UserBook>, ApiError>;
-    /// Opt-in write: set a shelf entry's edition (`update_user_books_by_pk` with
+    /// Opt-in write: set a shelf entry's edition (`update_user_book` with
     /// `_set: { edition_id }` — touches only that field). Needs `write:library`.
     fn set_user_book_edition(&self, user_book_id: i64, edition_id: i64) -> Result<(), ApiError>;
-    /// Opt-in write: remove a shelf entry (`delete_user_books_by_pk`, the same
+    /// Opt-in write: remove a shelf entry (`delete_user_book`, the same
     /// action the official clients send on "remove from library"; irreversible
     /// for the row). Needs `write:library`.
     fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError>;
-    /// Opt-in write: add a book to a shelf (`insert_user_books_one`); returns
+    /// Opt-in write: add a book to a shelf (`insert_user_book`); returns
     /// the new shelf entry's id. Needs `write:library`.
     fn add_user_book(&self, book_id: i64, edition_id: i64, status_id: i64) -> Result<i64, ApiError>;
     /// Number of API requests issued so far (for run summaries).
@@ -372,17 +385,23 @@ query MyUserBooks($limit: Int!, $offset: Int!) {
 }
 "#;
 
+// The token-available library mutations are the singular custom root fields
+// (insert_user_book / update_user_book / delete_user_book — the operations the
+// write:library scope grants in https://api.hardcover.app/capabilities.json).
+// The Hasura-style *_one / *_by_pk variants are NOT available to API tokens and
+// answer 403 unsupported_operation.
 const M_UPDATE_USER_BOOK_EDITION: &str = r#"
 mutation UpdateUserBookEdition($id: Int!, $edition: Int!) {
-  update_user_books_by_pk(pk_columns: { id: $id }, _set: { edition_id: $edition }) {
+  update_user_book(id: $id, object: { edition_id: $edition }) {
     id
+    error
   }
 }
 "#;
 
 const M_DELETE_USER_BOOK: &str = r#"
 mutation DeleteUserBook($id: Int!) {
-  delete_user_books_by_pk(pk_columns: { id: $id }) {
+  delete_user_book(id: $id) {
     id
   }
 }
@@ -390,8 +409,9 @@ mutation DeleteUserBook($id: Int!) {
 
 const M_INSERT_USER_BOOK: &str = r#"
 mutation InsertUserBook($book: Int!, $edition: Int!, $status: Int!) {
-  insert_user_books_one(object: { book_id: $book, edition_id: $edition, status_id: $status }) {
+  insert_user_book(object: { book_id: $book, edition_id: $edition, status_id: $status }) {
     id
+    error
   }
 }
 "#;
@@ -606,11 +626,11 @@ impl HardcoverApi for HttpHardcoverApi {
             M_UPDATE_USER_BOOK_EDITION,
             json!({ "id": user_book_id, "edition": edition_id }),
         )?;
-        if mutation_returned_row(&data, "update_user_books_by_pk", user_book_id) {
+        if mutation_returned_row(&data, "update_user_book", user_book_id) {
             Ok(())
         } else {
             Err(ApiError::new(
-                format!("update_user_books_by_pk returned no row for id {}", user_book_id),
+                format!("update_user_book returned no row for id {}", user_book_id),
                 None,
             ))
         }
@@ -619,11 +639,11 @@ impl HardcoverApi for HttpHardcoverApi {
     fn delete_user_book(&self, user_book_id: i64) -> Result<(), ApiError> {
         let data = self
             .graphql(M_DELETE_USER_BOOK, json!({ "id": user_book_id }))?;
-        if mutation_returned_row(&data, "delete_user_books_by_pk", user_book_id) {
+        if mutation_returned_row(&data, "delete_user_book", user_book_id) {
             Ok(())
         } else {
             Err(ApiError::new(
-                format!("delete_user_books_by_pk returned no row for id {}", user_book_id),
+                format!("delete_user_book returned no row for id {}", user_book_id),
                 None,
             ))
         }
@@ -634,10 +654,17 @@ impl HardcoverApi for HttpHardcoverApi {
             M_INSERT_USER_BOOK,
             json!({ "book": book_id, "edition": edition_id, "status": status_id }),
         )?;
-        match data.pointer("/insert_user_books_one/id").and_then(|v| v.as_i64()) {
-            Some(id) => Ok(id),
-            None => Err(ApiError::new(
-                format!("insert_user_books_one returned no id for book {}", book_id),
+        // The singular mutation reports application-level failures in `error`;
+        // a non-null error must not be read as success.
+        let row = data.get("insert_user_book");
+        let err = row
+            .and_then(|r| r.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match row.and_then(|r| r.get("id")).and_then(|v| v.as_i64()) {
+            Some(id) if err.is_empty() => Ok(id),
+            _ => Err(ApiError::new(
+                format!("insert_user_book failed for book {} (error: {})", book_id, if err.is_empty() { "no id returned" } else { err }),
                 None,
             )),
         }
@@ -806,16 +833,19 @@ fn truncate(s: &str) -> String {
     s.chars().take(500).collect()
 }
 
-/// Strict check that a `*_by_pk` mutation returned the expected row. A missing
-/// key, a null row, or a mismatched id all count as failure — for irreversible
-/// mutations a malformed success response must not be read as success.
+/// Strict check that a singular mutation returned the expected row with no
+/// application-level error. A missing key, a null row, a mismatched id, or a
+/// non-null `error` field all count as failure — for irreversible mutations a
+/// malformed success response must not be read as success.
 fn mutation_returned_row(data: &Value, key: &str, expected_id: i64) -> bool {
     match data.get(key) {
-        Some(row) => row
-            .get("id")
-            .and_then(|v| v.as_i64())
-            .map(|id| id == expected_id)
-            .unwrap_or(false),
-        None => false,
+        Some(row) if !row.is_null() => {
+            let err = row.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            row.get("id")
+                .and_then(|v| v.as_i64())
+                .map(|id| id == expected_id && err.is_empty())
+                .unwrap_or(false)
+        }
+        _ => false,
     }
 }
