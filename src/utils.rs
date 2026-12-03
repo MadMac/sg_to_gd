@@ -299,6 +299,7 @@ pub fn get_goodreads_rows(contents: &str) -> Vec<GoodreadsRow> {
     cleaned_goodreads_rows
 }
 
+#[allow(dead_code)] // used by the library/tests; the CLI path goes through Run
 pub fn get_storygraph_rows(contents: &str) -> Vec<StorygraphRow> {
     get_storygraph_rows_with_indices(contents)
         .into_iter()
