@@ -1,4 +1,5 @@
 use sg_to_gd::app::*;
+use sg_to_gd::plan::*;
 use sg_to_gd::resolve::*;
 use sg_to_gd::utils::*;
 use std::fs;
@@ -19,7 +20,7 @@ fn test_app_new_initial_state() {
     assert!(app.message.is_empty());
     assert!(app.target_file.is_none());
     assert!(app.storygraph_file.is_none());
-    assert!(app.export_rows.is_empty());
+    assert!(app.run.export_rows().is_empty());
 }
 
 // ============================================================================
@@ -126,7 +127,7 @@ fn test_app_move_selection_up_file_selection() {
 #[test]
 fn test_app_move_selection_down_results() {
     let mut app = App::new();
-    app.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
         ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
         ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string()), 0),
@@ -141,7 +142,7 @@ fn test_app_move_selection_down_results() {
 #[test]
 fn test_app_move_selection_up_results() {
     let mut app = App::new();
-    app.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
         ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
         ExportRow::new("3".to_string(), "to-read".to_string(), Some("Book 3".to_string()), Some("Author 3".to_string()), 0),
@@ -160,7 +161,7 @@ fn test_app_move_selection_up_results() {
 #[test]
 fn test_app_toggle_book_selection() {
     let mut app = App::new();
-    app.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
         ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
@@ -168,13 +169,13 @@ fn test_app_toggle_book_selection() {
     app.screen = Screen::Results;
     
     // Initially all books are selected (default in ExportRow)
-    assert!(app.export_rows[0].selected);
+    assert!(app.run.export_rows()[0].selected);
     
     app.toggle_book_selection();
-    assert!(!app.export_rows[0].selected);
+    assert!(!app.run.export_rows()[0].selected);
     
     app.toggle_book_selection();
-    assert!(app.export_rows[0].selected);
+    assert!(app.run.export_rows()[0].selected);
 }
 
 // ============================================================================
@@ -219,7 +220,7 @@ fn test_app_go_back() {
 #[test]
 fn test_app_duplicate_navigation_next() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
         FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
@@ -240,7 +241,7 @@ fn test_app_duplicate_navigation_next() {
 #[test]
 fn test_app_duplicate_navigation_previous() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
         FuzzyMatch { storygraph_index: 2, target_index: 2, similarity_score: 0.85 },
@@ -265,7 +266,7 @@ fn test_app_duplicate_navigation_previous() {
 #[test]
 fn test_app_accept_current() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -273,111 +274,111 @@ fn test_app_accept_current() {
     
     app.accept_current();
     // No API answer for these fuzzy rows: the recommendation is the CSV default Skip
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1);
 }
 
 #[test]
 fn test_app_skip_current() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
     app.current_match_index = 0;
     
     app.skip_current();
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1);
 }
 
 #[test]
 fn test_app_skip_current_last_match_auto_continues() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     app.current_match_index = 0;
-    app.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
-    app.storygraph_rows = vec![
+    ]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "9999999999".to_string(),
             read_status: "to-read".to_string(),
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         }
-    ];
+    ]);
     
     // When skipping the last match, should automatically continue
     app.skip_current();
     // Should have automatically continued to Results screen
     assert_eq!(app.screen, Screen::Results);
-    assert!(app.export_rows.is_empty()); // No books to export since we skipped the only one
+    assert!(app.run.export_rows().is_empty()); // No books to export since we skipped the only one
 }
 
 #[test]
 fn test_app_accept_current_last_match_auto_continues() {
     let mut app = App::new();
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     app.current_match_index = 0;
-    app.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
-    app.storygraph_rows = vec![
+    ]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "9999999999".to_string(),
             read_status: "to-read".to_string(),
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         }
-    ];
+    ]);
     
     // When accepting the last match, should automatically continue
     app.accept_current();
     // Should have automatically continued to Results screen
     assert_eq!(app.screen, Screen::Results);
     // Accepting = accepting the recommendation; with no API answer that is Skip
-    assert!(app.export_rows.is_empty());
+    assert!(app.run.export_rows().is_empty());
 }
 
 #[test]
 fn test_app_accept_all_recommendations() {
     let mut app = hardcover_app_with_shelf_hit();
-    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 }];
+    *app.run.fuzzy_matches_mut() = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 }];
     // Bulk-accept sets every review item to its recommendation: the API's Skip
     // for the shelf hit, the CSV default Skip for the fuzzy row (no API answer).
     app.accept_all_recommendations();
     assert_eq!(app.screen, Screen::Results, "no planned writes -> straight to results");
-    assert!(app.export_rows.is_empty(), "both rows follow the Skip recommendation");
-    assert!(app.fuzzy_matches.is_empty());
-    assert!(app.resolutions.is_empty());
+    assert!(app.run.export_rows().is_empty(), "both rows follow the Skip recommendation");
+    assert!(app.run.fuzzy_matches().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 #[test]
 fn test_app_accept_current_uses_recommendation() {
     let mut app = hardcover_app_with_shelf_hit();
     // two review items so accept_current advances instead of auto-continuing
-    app.api_resolutions.push(shelf_hit_resolution(0, "1111111111"));
+    app.run.api_resolutions_mut().push(shelf_hit_resolution(0, "1111111111"));
     app.screen = Screen::DuplicateReview;
     app.current_match_index = 0; // the shelf-hit API item
     app.accept_current();
     assert_eq!(app.current_match_index, 1);
     assert_eq!(
-        app.api_verdicts.get(&0),
+        app.run.api_verdicts().get(&0),
         Some(&DuplicateResolution::SkipStorygraph),
         "accept = accept the recommendation (Skip here), not unconditionally Keep"
     );
@@ -386,15 +387,15 @@ fn test_app_accept_current_uses_recommendation() {
 #[test]
 fn test_app_skip_all() {
     let mut app = App::new();
-    app.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
-    app.storygraph_rows = vec![
+    ]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "2222222222".to_string(),
             read_status: "to-read".to_string(),
@@ -407,8 +408,8 @@ fn test_app_skip_all() {
             title: Some("Book Three".to_string()),
             author: Some("Author Three".to_string()),
         }
-    ];
-    app.fuzzy_matches = vec![
+    ]);
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
         FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
     ];
@@ -416,9 +417,9 @@ fn test_app_skip_all() {
     app.skip_all();
     // Skipping all matches should continue straight to Results with no books
     assert_eq!(app.screen, Screen::Results);
-    assert!(app.export_rows.is_empty());
-    assert!(app.fuzzy_matches.is_empty());
-    assert!(app.resolutions.is_empty());
+    assert!(app.run.export_rows().is_empty());
+    assert!(app.run.fuzzy_matches().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 // ============================================================================
@@ -430,17 +431,17 @@ fn test_app_apply_resolutions_and_continue() {
     let mut app = App::new();
     
     // Set up Goodreads rows
-    app.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
+    ]);
     
     // Set up Storygraph rows
-    app.storygraph_rows = vec![
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "2222222222".to_string(),
             read_status: "to-read".to_string(),
@@ -453,17 +454,17 @@ fn test_app_apply_resolutions_and_continue() {
             title: Some("Book Three".to_string()),
             author: Some("Author Three".to_string()),
         }
-    ];
+    ]);
     
     // Set up fuzzy matches - both SG books fuzzy match with GR book
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 0.90 },
     ];
     
     // Accept first, skip second
-    app.resolutions.insert(0, DuplicateResolution::KeepBoth);
-    app.resolutions.insert(1, DuplicateResolution::SkipStorygraph);
+    app.run.resolutions_mut().insert(0, DuplicateResolution::KeepBoth);
+    app.run.resolutions_mut().insert(1, DuplicateResolution::SkipStorygraph);
     
     app.apply_resolutions_and_continue();
     
@@ -471,12 +472,12 @@ fn test_app_apply_resolutions_and_continue() {
     assert_eq!(app.screen, Screen::Results);
     
     // Should have filtered out the skipped book
-    assert_eq!(app.export_rows.len(), 1);
-    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    assert_eq!(app.run.export_rows().len(), 1);
+    assert_eq!(app.run.export_rows()[0].title, Some("Book Two".to_string()));
     
     // Fuzzy matches and resolutions should be cleared
-    assert!(app.fuzzy_matches.is_empty());
-    assert!(app.resolutions.is_empty());
+    assert!(app.run.fuzzy_matches().is_empty());
+    assert!(app.run.resolutions().is_empty());
     assert_eq!(app.current_match_index, 0);
 }
 
@@ -486,17 +487,17 @@ fn test_app_apply_resolutions_hardcover_mode() {
     app.target = Target::Hardcover;
     
     // Book One already exists in Hardcover by ISBN
-    app.hardcover_rows = vec![
+    app.run.set_hardcover_rows_for_test(vec![
         HardcoverRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: String::new(),
         }
-    ];
+    ]);
     
     // Cleaned Storygraph rows with raw record positions 4 and 7
-    app.storygraph_rows = vec![
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "1111111111".to_string(),
             read_status: "to-read".to_string(),
@@ -509,14 +510,14 @@ fn test_app_apply_resolutions_hardcover_mode() {
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         }
-    ];
-    app.storygraph_raw_indices = vec![4, 7];
+    ]);
+    app.run.set_storygraph_raw_indices_for_test(vec![4, 7]);
     
     // A fuzzy match on the Storygraph copy of Book One, resolved as KeepBoth
-    app.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 }
     ];
-    app.resolutions.insert(0, DuplicateResolution::KeepBoth);
+    app.run.resolutions_mut().insert(0, DuplicateResolution::KeepBoth);
     
     app.apply_resolutions_and_continue();
     
@@ -525,18 +526,18 @@ fn test_app_apply_resolutions_hardcover_mode() {
     // The match is kept, but Book One is still excluded because it exists in
     // Hardcover by ISBN. If the mode were ignored, empty goodreads_rows would
     // have let both books through.
-    assert_eq!(app.export_rows.len(), 1);
-    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    assert_eq!(app.run.export_rows().len(), 1);
+    assert_eq!(app.run.export_rows()[0].title, Some("Book Two".to_string()));
     // source_index must be the raw record position, not the cleaned-list position
-    assert_eq!(app.export_rows[0].source_index, 7);
+    assert_eq!(app.run.export_rows()[0].source_index, 7);
     
     // Filename must include the mode
-    let output_file = app.output_file.expect("output file set");
+    let output_file = app.run.output_file().expect("output file set");
     assert!(output_file.starts_with("export_hardcover_"));
     assert!(output_file.ends_with(".csv"));
     
-    assert!(app.fuzzy_matches.is_empty());
-    assert!(app.resolutions.is_empty());
+    assert!(app.run.fuzzy_matches().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 // ============================================================================
@@ -601,13 +602,13 @@ fn shelf_hit_resolution_with_plan(sg_index: usize, isbn: &str) -> ApiResolution 
 fn hardcover_app_with_shelf_hit() -> App {
     let mut app = App::new();
     app.target = Target::Hardcover;
-    app.hardcover_rows = vec![HardcoverRow {
+    app.run.set_hardcover_rows_for_test(vec![HardcoverRow {
         title: Some("Book One".to_string()),
         author: Some("Author One".to_string()),
         isbn: "1111111111".to_string(),
         isbn13: String::new(),
-    }];
-    app.storygraph_rows = vec![
+    }]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "1111111111".to_string(),
             read_status: "to-read".to_string(),
@@ -620,40 +621,40 @@ fn hardcover_app_with_shelf_hit() -> App {
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         },
-    ];
-    app.storygraph_raw_indices = vec![0, 1];
-    app.api_resolutions = vec![shelf_hit_resolution(1, "2222222222")];
-    app.api_verdicts.insert(0, DuplicateResolution::SkipStorygraph);
+    ]);
+    app.run.set_storygraph_raw_indices_for_test(vec![0, 1]);
+    app.set_api_resolutions(vec![shelf_hit_resolution(1, "2222222222")]);
+    app.run.api_verdicts_mut().insert(0, DuplicateResolution::SkipStorygraph);
     app
 }
 
 #[test]
 fn test_toggle_api_fallback() {
     let mut app = App::new();
-    assert!(app.api_enabled);
+    assert!(app.run.api_enabled());
     app.toggle_api_fallback();
-    assert!(!app.api_enabled);
+    assert!(!app.run.api_enabled());
     app.toggle_api_fallback();
-    assert!(app.api_enabled);
+    assert!(app.run.api_enabled());
 }
 
 #[test]
 fn test_review_total_includes_api_shelf_hits() {
     let mut app = hardcover_app_with_shelf_hit();
-    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    *app.run.fuzzy_matches_mut() = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
     assert_eq!(app.review_total(), 2);
-    app.api_resolutions.clear();
+    app.run.api_resolutions_mut().clear();
     assert_eq!(app.review_total(), 1);
 }
 
 #[test]
 fn test_set_resolution_at_routes_api_items() {
     let mut app = hardcover_app_with_shelf_hit();
-    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
-    app.set_resolution_at(0, DuplicateResolution::KeepBoth);
-    app.set_resolution_at(1, DuplicateResolution::KeepBoth); // API item index
-    assert_eq!(app.resolutions.get(&0), Some(&DuplicateResolution::KeepBoth));
-    assert_eq!(app.api_verdicts.get(&0), Some(&DuplicateResolution::KeepBoth));
+    *app.run.fuzzy_matches_mut() = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    app.run.set_resolution_at(0, DuplicateResolution::KeepBoth);
+    app.run.set_resolution_at(1, DuplicateResolution::KeepBoth); // API item index
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::KeepBoth));
+    assert_eq!(app.run.api_verdicts().get(&0), Some(&DuplicateResolution::KeepBoth));
 }
 
 #[test]
@@ -662,23 +663,23 @@ fn test_api_shelf_hit_skip_excluded_from_export() {
     app.apply_resolutions_and_continue();
     assert_eq!(app.screen, Screen::Results);
     // Book One: in CSV by ISBN. Book Two: API shelf hit, pre-set Skip. Export empty.
-    assert!(app.export_rows.is_empty(), "both rows excluded: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert!(app.run.export_rows().is_empty(), "both rows excluded: {:?}", app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
 #[test]
 fn test_api_shelf_hit_overridden_to_keep_is_exported() {
     let mut app = hardcover_app_with_shelf_hit();
     // User overrides the API suggestion for the shelf-hit item (virtual index 0)
-    app.api_verdicts.insert(0, DuplicateResolution::KeepBoth);
+    app.run.api_verdicts_mut().insert(0, DuplicateResolution::KeepBoth);
     app.apply_resolutions_and_continue();
-    assert_eq!(app.export_rows.len(), 1);
-    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    assert_eq!(app.run.export_rows().len(), 1);
+    assert_eq!(app.run.export_rows()[0].title, Some("Book Two".to_string()));
 }
 
 #[test]
 fn test_navigation_spans_api_items() {
     let mut app = hardcover_app_with_shelf_hit();
-    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
+    *app.run.fuzzy_matches_mut() = vec![FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 90.0 }];
     assert_eq!(app.current_match_index, 0);
     app.next_match();
     assert_eq!(app.current_match_index, 1, "moves into the API item");
@@ -741,7 +742,7 @@ fn test_process_files_does_not_block_on_slow_api() {
     let mut app = App::new();
     app.target = Target::Hardcover;
     app.screen = Screen::FileSelection;
-    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.run.set_api_override(Some(("test-token".to_string(), endpoint)));
     app.target_file = Some(hc.to_string_lossy().to_string());
     app.storygraph_file = Some(sg.to_string_lossy().to_string());
 
@@ -749,7 +750,7 @@ fn test_process_files_does_not_block_on_slow_api() {
     app.process_files().unwrap();
     let elapsed = start.elapsed();
 
-    assert!(app.api_pending, "API fallback should be running in the background");
+    assert!(app.run.api_pending(), "API fallback should be running in the background");
     assert!(
         elapsed < Duration::from_millis(800),
         "process_files blocked the UI thread for {:?} (resolver runs several 1s requests)",
@@ -759,16 +760,16 @@ fn test_process_files_does_not_block_on_slow_api() {
 
     // Poll until the worker finishes; the screen must then advance
     let deadline = Instant::now() + Duration::from_secs(20);
-    while app.api_pending && Instant::now() < deadline {
+    while app.run.api_pending() && Instant::now() < deadline {
         app.poll_api_result();
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!app.api_pending, "worker never finished");
+    assert!(!app.run.api_pending(), "worker never finished");
     assert_eq!(app.screen, Screen::Results, "no fuzzy matches -> straight to results");
-    assert_eq!(app.api_resolutions.len(), 1);
-    assert_eq!(app.api_resolutions[0].kind, ResolutionKind::Unresolved);
+    assert_eq!(app.run.api_resolutions().len(), 1);
+    assert_eq!(app.run.api_resolutions()[0].kind, ResolutionKind::Unresolved);
     // progress counters were reported and reached the total
-    let (done, total, reqs) = app.api_progress.as_ref().unwrap().snapshot();
+    let (done, total, reqs) = app.run.api_progress_snapshot();
     assert_eq!((done, total), (1, 1));
     assert!(reqs >= 3, "batch + searches + shelf fetch: {}", reqs);
 }
@@ -776,14 +777,14 @@ fn test_process_files_does_not_block_on_slow_api() {
 #[test]
 fn test_poll_api_result_applies_outcome_and_preseeds_review() {
     let mut app = hardcover_app_with_shelf_hit();
-    app.api_resolutions.clear();
-    app.api_verdicts.clear();
+    app.run.api_resolutions_mut().clear();
+    app.run.api_verdicts_mut().clear();
     app.screen = Screen::FileSelection;
-    app.fuzzy_matches.clear();
+    app.run.fuzzy_matches_mut().clear();
 
     let (tx, rx) = std::sync::mpsc::channel();
-    app.api_rx = Some(rx);
-    app.api_pending = true;
+    app.run.set_api_worker_channel_for_test(rx);
+    app.run.set_api_pending_for_test(true);
     tx.send(ResolveOutcome {
         resolutions: vec![shelf_hit_resolution(1, "2222222222")],
         skip_sg_indices: vec![1],
@@ -793,17 +794,17 @@ fn test_poll_api_result_applies_outcome_and_preseeds_review() {
     .unwrap();
 
     app.poll_api_result();
-    assert!(!app.api_pending);
-    assert!(app.api_ran);
-    assert_eq!(app.api_resolutions.len(), 1);
-    assert_eq!(app.api_verdicts.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert!(!app.run.api_pending());
+    assert!(app.run.api_ran());
+    assert_eq!(app.run.api_resolutions().len(), 1);
+    assert_eq!(app.run.api_verdicts().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.screen, Screen::DuplicateReview, "shelf-hit item forces the review screen");
 }
 
 #[test]
 fn test_process_files_ignored_while_api_pending() {
     let mut app = App::new();
-    app.api_pending = true;
+    app.run.set_api_pending_for_test(true);
     // No files selected: would error if it actually ran
     assert!(app.process_files().is_ok());
 }
@@ -852,27 +853,27 @@ fn start_write_fake_hardcover(record: std::sync::Arc<std::sync::Mutex<Vec<String
 /// this via poll_writes_result; tests do it inline).
 fn drive_writes(app: &mut App) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while app.writes_pending && std::time::Instant::now() < deadline {
+    while app.run.writes_pending() && std::time::Instant::now() < deadline {
         app.poll_writes_result();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(!app.writes_pending, "write worker never finished");
+    assert!(!app.run.writes_pending(), "write worker never finished");
 }
 
 fn app_with_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = hardcover_app_with_shelf_hit();
-    app.api_resolutions = vec![shelf_hit_resolution_with_plan(1, "2222222222")];
-    app.api_ran = true;
+    app.set_api_resolutions(vec![shelf_hit_resolution_with_plan(1, "2222222222")]);
+    app.run.set_api_ran(true);
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
-    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.run.set_api_override(Some(("test-token".to_string(), endpoint)));
     (app, record)
 }
 
 #[test]
 fn test_plan_action_defaults_all_selected() {
     let (app, _rec) = app_with_plan();
-    let r = &app.api_resolutions[0];
+    let r = &app.run.api_resolutions()[0];
     assert!(app.plan_action_selected(1, 0, &r.plan[0]), "switch selected by default");
     assert!(app.plan_action_selected(1, 1, &r.plan[1]), "delete selected by default (dedup is default-on; the preview screen gates it)");
 }
@@ -882,7 +883,7 @@ fn test_toggle_plan_actions_by_kind() {
     let (mut app, _rec) = app_with_plan();
     app.screen = Screen::DuplicateReview;
     app.current_match_index = 0; // the shelf-hit item (no fuzzy matches)
-    let plan = app.api_resolutions[0].plan.clone();
+    let plan = app.run.api_resolutions()[0].plan.clone();
     assert!(app.plan_action_selected(1, 1, &plan[1]), "delete selected by default");
     app.toggle_plan_actions(PlanKind::Delete);
     assert!(!app.plan_action_selected(1, 1, &plan[1]), "delete toggled off");
@@ -901,11 +902,11 @@ fn test_apply_resolutions_goes_to_preview_then_applies_writes_on_confirm() {
 
     app.confirm_plan_preview();
     assert_eq!(app.screen, Screen::ApplyingWrites, "confirming starts the background apply instead of freezing");
-    assert!(app.writes_pending);
+    assert!(app.run.writes_pending());
     drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
     // switch + delete are both default-on now: both applied
-    let summary = app.write_summary.as_deref().unwrap_or("");
+    let summary = app.run.write_summary().unwrap_or("");
     assert!(summary.contains("2 applied"), "summary: {}", summary);
     let reqs = rec.lock().unwrap().clone();
     assert_eq!(reqs.len(), 2, "switch + delete mutations sent: {:?}", reqs.len());
@@ -913,7 +914,7 @@ fn test_apply_resolutions_goes_to_preview_then_applies_writes_on_confirm() {
     assert!(reqs.iter().any(|r| r.contains("delete_user_book")), "delete mutation sent");
     assert!(reqs.iter().any(|r| r.contains("\"edition\": 200")), "targets the Storygraph-ISBN edition 200");
     // the switched row stays out of the export
-    assert!(app.export_rows.is_empty(), "shelf-hit row skipped from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert!(app.run.export_rows().is_empty(), "shelf-hit row skipped from export: {:?}", app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
 #[test]
@@ -924,7 +925,7 @@ fn test_preview_back_returns_to_review_without_applying() {
     assert_eq!(app.screen, Screen::PlanPreview);
     app.back_from_preview();
     assert_eq!(app.screen, Screen::DuplicateReview, "back keeps the review state for adjusting");
-    assert!(!app.fuzzy_matches.is_empty() || !app.api_resolutions.is_empty(), "review state preserved");
+    assert!(!app.run.fuzzy_matches().is_empty() || !app.run.api_resolutions().is_empty(), "review state preserved");
     assert!(rec.lock().unwrap().is_empty(), "no writes applied");
 }
 
@@ -932,7 +933,7 @@ fn test_preview_back_returns_to_review_without_applying() {
 fn test_apply_resolutions_delete_skipped_when_dedup_opted_out() {
     let (mut app, rec) = app_with_plan();
     app.toggle_dedup(); // global opt-out: destructive deletes off (default on)
-    assert!(!app.dedup_enabled);
+    assert!(!app.run.dedup_enabled());
     app.apply_resolutions_and_continue();
     assert_eq!(app.screen, Screen::PlanPreview, "switch still selected");
     assert_eq!(app.selected_planned_actions().len(), 1, "only the switch remains");
@@ -951,7 +952,7 @@ fn test_apply_resolutions_no_writes_when_writes_opted_out() {
     app.apply_resolutions_and_continue();
     assert_eq!(app.screen, Screen::Results, "no selected writes -> no preview, straight to results");
     assert!(rec.lock().unwrap().is_empty(), "no mutations sent");
-    assert!(app.write_summary.is_none());
+    assert!(app.run.write_summary().is_none());
 }
 
 #[test]
@@ -960,23 +961,23 @@ fn test_apply_resolutions_writes_apply_even_when_verdict_overridden_to_keep() {
     // decision; overriding a row to Keep exports it AND still applies the
     // selected plan (visible on the preview screen).
     let (mut app, rec) = app_with_plan();
-    app.api_verdicts.insert(0, DuplicateResolution::KeepBoth); // user overrides: export it
+    app.run.api_verdicts_mut().insert(0, DuplicateResolution::KeepBoth); // user overrides: export it
     app.apply_resolutions_and_continue();
     assert_eq!(app.screen, Screen::PlanPreview);
     app.confirm_plan_preview();
     drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
     assert!(!rec.lock().unwrap().is_empty(), "selected writes still applied — no silent drop");
-    assert_eq!(app.export_rows.len(), 1, "row exported when verdict is Keep");
+    assert_eq!(app.run.export_rows().len(), 1, "row exported when verdict is Keep");
 }
 
 #[test]
 fn test_apply_resolutions_no_writes_without_api_ran() {
     let (mut app, rec) = app_with_plan();
-    app.api_ran = false; // no API outcome this run -> no writes
+    app.run.set_api_ran(false); // no API outcome this run -> no writes
     app.apply_resolutions_and_continue();
     assert!(rec.lock().unwrap().is_empty());
-    assert!(app.write_summary.is_none());
+    assert!(app.run.write_summary().is_none());
 }
 
 // ============================================================================
@@ -1004,11 +1005,11 @@ fn catalog_hit_resolution_with_add(sg_index: usize, isbn: &str) -> ApiResolution
 
 fn app_with_add_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = hardcover_app_with_shelf_hit();
-    app.api_resolutions = vec![catalog_hit_resolution_with_add(1, "2222222222")];
-    app.api_ran = true;
+    app.set_api_resolutions(vec![catalog_hit_resolution_with_add(1, "2222222222")]);
+    app.run.set_api_ran(true);
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
-    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.run.set_api_override(Some(("test-token".to_string(), endpoint)));
     (app, record)
 }
 
@@ -1016,7 +1017,7 @@ fn app_with_add_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
 fn test_add_plan_is_a_review_item_and_default_selected() {
     let (app, _rec) = app_with_add_plan();
     assert_eq!(app.review_total(), 1, "catalog hit with a plan gets a review row");
-    let r = &app.api_resolutions[0];
+    let r = &app.run.api_resolutions()[0];
     assert!(app.plan_action_selected(1, 0, &r.plan[0]), "adds pre-selected (non-destructive)");
 }
 
@@ -1029,25 +1030,26 @@ fn test_apply_resolutions_adds_via_api_and_excludes_from_export() {
     app.confirm_plan_preview();
     drive_writes(&mut app);
     assert_eq!(app.screen, Screen::Results);
-    let summary = app.write_summary.as_deref().unwrap_or("");
+    let summary = app.run.write_summary().unwrap_or("");
     assert!(summary.contains("1 applied"), "summary: {}", summary);
     let reqs = rec.lock().unwrap().clone();
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].contains("insert_user_book"), "insert sent: {}", reqs[0]);
     assert!(!reqs[0].contains("9001"), "request, not response");
     // Book Two was added via API -> excluded from the CSV export (Book One is in the CSV)
-    assert!(app.export_rows.is_empty(), "added row excluded from export: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert!(app.run.export_rows().is_empty(), "added row excluded from export: {:?}", app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
 #[test]
 fn test_apply_resolutions_add_toggled_off_keeps_row_in_export() {
     let (mut app, rec) = app_with_add_plan();
-    app.plan_verdicts.insert(PlanKey { sg_index: 1, action_idx: 0 }, false); // user opts out
+    let add_action = app.run.api_resolutions().iter().find(|r| r.sg_index == 1).unwrap().plan[0].clone();
+    app.run.plan_mut().toggle_action(1, 0, &add_action); // user opts out
     app.apply_resolutions_and_continue();
     assert!(rec.lock().unwrap().is_empty(), "no insert when the add is deselected");
-    assert!(app.write_summary.is_none());
-    assert_eq!(app.export_rows.len(), 1, "row stays in the CSV export");
-    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    assert!(app.run.write_summary().is_none());
+    assert_eq!(app.run.export_rows().len(), 1, "row stays in the CSV export");
+    assert_eq!(app.run.export_rows()[0].title, Some("Book Two".to_string()));
 }
 
 // ============================================================================
@@ -1060,27 +1062,27 @@ fn test_apply_resolutions_add_toggled_off_keeps_row_in_export() {
 fn app_with_add_and_shelf_hit(add_first: bool) -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = App::new();
     app.target = Target::Hardcover;
-    app.hardcover_rows = vec![HardcoverRow {
+    app.run.set_hardcover_rows_for_test(vec![HardcoverRow {
         title: Some("Book One".to_string()),
         author: Some("Author One".to_string()),
         isbn: "1111111111".to_string(),
         isbn13: String::new(),
-    }];
-    app.storygraph_rows = vec![
+    }]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow { isbn: "1111111111".to_string(), read_status: "to-read".to_string(), title: Some("Book One".to_string()), author: Some("Author One".to_string()) },
         StorygraphRow { isbn: "2222222222".to_string(), read_status: "to-read".to_string(), title: Some("Book Two".to_string()), author: Some("Author Two".to_string()) },
         StorygraphRow { isbn: "3333333333".to_string(), read_status: "to-read".to_string(), title: Some("Book Three".to_string()), author: Some("Author Three".to_string()) },
-    ];
-    app.storygraph_raw_indices = vec![0, 1, 2];
+    ]);
+    app.run.set_storygraph_raw_indices_for_test(vec![0, 1, 2]);
     // Book One is in the Hardcover CSV; Book Two is a shelf hit; Book Three is a
     // catalog hit with a planned add. Review order is chosen by the caller.
     let add = catalog_hit_resolution_with_add(2, "3333333333");
     let shelf = shelf_hit_resolution(1, "2222222222");
-    app.api_resolutions = if add_first { vec![add, shelf] } else { vec![shelf, add] };
-    app.api_ran = true;
+    app.set_api_resolutions(if add_first { vec![add, shelf] } else { vec![shelf, add] });
+    app.run.set_api_ran(true);
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
-    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.run.set_api_override(Some(("test-token".to_string(), endpoint)));
     (app, record)
 }
 
@@ -1088,8 +1090,8 @@ fn app_with_add_and_shelf_hit(add_first: bool) -> (App, std::sync::Arc<std::sync
 fn test_apply_resolutions_add_row_verdict_does_not_leak_into_shelf_hit() {
     // review slot 0 = planned add (verdict Keep), slot 1 = shelf hit (verdict Skip)
     let (mut app, rec) = app_with_add_and_shelf_hit(true);
-    app.set_resolution_at(0, DuplicateResolution::KeepBoth);
-    app.set_resolution_at(1, DuplicateResolution::SkipStorygraph);
+    app.run.set_resolution_at(0, DuplicateResolution::KeepBoth);
+    app.run.set_resolution_at(1, DuplicateResolution::SkipStorygraph);
     app.apply_resolutions_and_continue();
     assert_eq!(app.screen, Screen::PlanPreview, "the add is selected -> preview first");
     app.confirm_plan_preview();
@@ -1099,9 +1101,9 @@ fn test_apply_resolutions_add_row_verdict_does_not_leak_into_shelf_hit() {
     assert!(reqs.iter().any(|r| r.contains("insert_user_book")), "the add was applied");
     // Book Three excluded (added via API); Book Two excluded by its OWN Skip verdict
     assert!(
-        app.export_rows.is_empty(),
+        app.run.export_rows().is_empty(),
         "shelf hit must not leak into the export: {:?}",
-        app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()
+        app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>()
     );
 }
 
@@ -1109,28 +1111,28 @@ fn test_apply_resolutions_add_row_verdict_does_not_leak_into_shelf_hit() {
 fn test_apply_resolutions_add_skip_verdict_does_not_drop_shelf_hit() {
     // review slot 0 = planned add (verdict Skip), slot 1 = shelf hit (verdict Keep)
     let (mut app, _rec) = app_with_add_and_shelf_hit(true);
-    app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
-    app.set_resolution_at(1, DuplicateResolution::KeepBoth);
+    app.run.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
+    app.run.set_resolution_at(1, DuplicateResolution::KeepBoth);
     app.apply_resolutions_and_continue();
     app.confirm_plan_preview();
     drive_writes(&mut app);
     // the shelf hit keeps its own Keep verdict -> Book Two is exported;
     // Book Three is still excluded (the add applied — adds are gated by their
     // own toggle, not by the row verdict)
-    assert_eq!(app.export_rows.len(), 1, "only the shelf hit is exported: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
-    assert_eq!(app.export_rows[0].title, Some("Book Two".to_string()));
+    assert_eq!(app.run.export_rows().len(), 1, "only the shelf hit is exported: {:?}", app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert_eq!(app.run.export_rows()[0].title, Some("Book Two".to_string()));
 }
 
 #[test]
 fn test_apply_resolutions_shelf_hit_first_still_aligned() {
     // review slot 0 = shelf hit (Skip), slot 1 = planned add — the aligned order
     let (mut app, _rec) = app_with_add_and_shelf_hit(false);
-    app.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
-    app.set_resolution_at(1, DuplicateResolution::KeepBoth);
+    app.run.set_resolution_at(0, DuplicateResolution::SkipStorygraph);
+    app.run.set_resolution_at(1, DuplicateResolution::KeepBoth);
     app.apply_resolutions_and_continue();
     app.confirm_plan_preview();
     drive_writes(&mut app);
-    assert!(app.export_rows.is_empty(), "shelf hit skipped, add applied: {:?}", app.export_rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>());
+    assert!(app.run.export_rows().is_empty(), "shelf hit skipped, add applied: {:?}", app.run.export_rows().iter().map(|r| r.title.clone()).collect::<Vec<_>>());
 }
 
 #[test]
@@ -1138,56 +1140,56 @@ fn test_apply_resolutions_mixed_fuzzy_adds_shelf_hits_each_row_gets_own_verdict(
     // Full mix: one fuzzy match, two planned adds, two shelf hits, interleaved.
     let mut app = App::new();
     app.target = Target::Hardcover;
-    app.hardcover_rows = vec![HardcoverRow {
+    app.run.set_hardcover_rows_for_test(vec![HardcoverRow {
         title: Some("Book One".to_string()),
         author: Some("Author One".to_string()),
         isbn: "1111111111".to_string(),
         isbn13: String::new(),
-    }];
+    }]);
     let mk = |isbn: &str, title: &str| StorygraphRow {
         isbn: isbn.to_string(),
         read_status: "to-read".to_string(),
         title: Some(title.to_string()),
         author: Some("Auth".to_string()),
     };
-    app.storygraph_rows = vec![
+    app.run.set_storygraph_rows_for_test(vec![
         mk("1111111111", "Book One"),   // 0: in the Hardcover CSV
         mk("2222222222", "Book Two"),   // 1: shelf hit
         mk("3333333333", "Book Three"), // 2: catalog hit + add
         mk("4444444444", "Book Four"),  // 3: shelf hit
         mk("5555555555", "Book Five"),  // 4: fuzzy match
         mk("6666666666", "Book Six"),   // 5: catalog hit + add
-    ];
-    app.storygraph_raw_indices = vec![0, 1, 2, 3, 4, 5];
-    app.fuzzy_matches = vec![FuzzyMatch { storygraph_index: 4, target_index: 0, similarity_score: 95.0 }];
+    ]);
+    app.run.set_storygraph_raw_indices_for_test(vec![0, 1, 2, 3, 4, 5]);
+    *app.run.fuzzy_matches_mut() = vec![FuzzyMatch { storygraph_index: 4, target_index: 0, similarity_score: 95.0 }];
     // interleaved review items: add, shelf hit, add, shelf hit (distinct Books)
     let mut add_six = catalog_hit_resolution_with_add(5, "6666666666");
     if let PlanAction::Add { book_id, .. } = &mut add_six.plan[0] {
         *book_id = 43; // a different Book, so both inserts go through
     }
-    app.api_resolutions = vec![
+    app.set_api_resolutions(vec![
         catalog_hit_resolution_with_add(2, "3333333333"),
         shelf_hit_resolution(1, "2222222222"),
         add_six,
         shelf_hit_resolution(3, "4444444444"),
-    ];
-    app.api_ran = true;
+    ]);
+    app.run.set_api_ran(true);
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
-    app.api_override = Some(("test-token".to_string(), endpoint));
+    app.run.set_api_override(Some(("test-token".to_string(), endpoint)));
 
     // virtual review order: fuzzy (0), then api items (1..4). Each verdict set
     // through the same entry point the key handler uses.
-    app.set_resolution_at(0, DuplicateResolution::KeepBoth);       // fuzzy Book Five: keep
-    app.set_resolution_at(1, DuplicateResolution::KeepBoth);       // add Book Three
-    app.set_resolution_at(2, DuplicateResolution::SkipStorygraph); // shelf hit Book Two: skip
-    app.set_resolution_at(3, DuplicateResolution::KeepBoth);       // add Book Six
-    app.set_resolution_at(4, DuplicateResolution::KeepBoth);       // shelf hit Book Four: keep
+    app.run.set_resolution_at(0, DuplicateResolution::KeepBoth);       // fuzzy Book Five: keep
+    app.run.set_resolution_at(1, DuplicateResolution::KeepBoth);       // add Book Three
+    app.run.set_resolution_at(2, DuplicateResolution::SkipStorygraph); // shelf hit Book Two: skip
+    app.run.set_resolution_at(3, DuplicateResolution::KeepBoth);       // add Book Six
+    app.run.set_resolution_at(4, DuplicateResolution::KeepBoth);       // shelf hit Book Four: keep
     app.apply_resolutions_and_continue();
     app.confirm_plan_preview();
     drive_writes(&mut app);
 
-    let titles: Vec<_> = app.export_rows.iter().map(|r| r.title.clone()).collect();
+    let titles: Vec<_> = app.run.export_rows().iter().map(|r| r.title.clone()).collect();
     assert_eq!(
         titles,
         vec![Some("Book Four".to_string()), Some("Book Five".to_string())],
@@ -1211,6 +1213,6 @@ fn test_cancel_writes_finishes_current_and_skips_rest() {
     assert_eq!(app.screen, Screen::Results);
     let reqs = rec.lock().unwrap().clone();
     assert!(reqs.len() <= 1, "at most the in-flight write was sent: {:?}", reqs.len());
-    let summary = app.write_summary.as_deref().unwrap_or("");
+    let summary = app.run.write_summary().unwrap_or("");
     assert!(summary.contains("skipped"), "cancelled actions show as skipped: {}", summary);
 }

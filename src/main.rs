@@ -12,7 +12,9 @@ use utils::Target;
 mod app;
 mod handler;
 mod hardcover_api;
+mod plan;
 mod resolve;
+mod run;
 mod ui;
 mod utils;
 
@@ -99,38 +101,23 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
 }
 
 fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
-    use std::fs;
-    use utils::{get_goodreads_rows, get_hardcover_rows, get_storygraph_rows, get_storygraph_rows_with_indices,
-               find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, save_export, save_hardcover_export,
-               generate_output_filename_with_mode, selected_source_indices, StorygraphCsv};
-    use resolve::{resolve, ResolutionKind};
+    use resolve::ResolutionKind;
+    use utils::generate_output_filename_with_mode;
 
-    let target_contents = fs::read_to_string(&opts.target_file)?;
-    let storygraph_contents = fs::read_to_string(&opts.storygraph_file)?;
-
+    // One pipeline for CLI and TUI: the Run module owns load → resolve →
+    // writes → export; this adapter just prints the same summary lines.
+    let mut run = run::Run::new(opts.target, opts.target_file.clone(), opts.storygraph_file.clone(), None);
+    run.load()?;
     let output_filename = generate_output_filename_with_mode(opts.target);
 
-    match opts.target {
-        Target::Goodreads => {
-            let cleaned_target_rows = get_goodreads_rows(&target_contents);
-            let cleaned_storygraph_rows = get_storygraph_rows(&storygraph_contents);
-            let export_rows = find_missing_books(cleaned_target_rows, cleaned_storygraph_rows);
-            save_export(&export_rows, &output_filename)?;
-            println!("Exported {} books to {}", export_rows.len(), output_filename);
-        }
+    let mut all_writes_failed = false;
+    let exported = match opts.target {
+        Target::Goodreads => run.export()?,
         Target::Hardcover => {
-            let cleaned_target_rows = get_hardcover_rows(&target_contents);
-            let indexed_storygraph_rows = get_storygraph_rows_with_indices(&storygraph_contents);
-            let storygraph_csv = StorygraphCsv::from_string(&storygraph_contents)?;
-            let sg_rows: Vec<utils::StorygraphRow> =
-                indexed_storygraph_rows.iter().map(|(_, r)| r.clone()).collect();
-
             // API fallback: resolve ISBN misses against the Hardcover API when a
             // token is present and --no-api was not passed; then apply the opt-in
             // writes (edition switch always, dedup only with --dedup) unless
             // --no-write was passed.
-            let mut skip_cleaned_indices: Vec<usize> = Vec::new();
-            let mut all_writes_failed = false;
             if !opts.no_api {
                 match hardcover_api::load_api_token() {
                     Ok(token) => {
@@ -141,8 +128,7 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(e) = probe {
                             eprintln!("Warning: Hardcover API unavailable ({}); using CSV-only results.", e);
                         } else {
-                            let fuzzy = find_fuzzy_matches(&cleaned_target_rows, &sg_rows, 200);
-                            let outcome = resolve(&api, &cleaned_target_rows, &sg_rows, &fuzzy);
+                            let outcome = run.resolve_now(&api);
                             for w in &outcome.warnings {
                                 eprintln!("Warning: {}", w);
                             }
@@ -162,10 +148,14 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             // destructive duplicate deletions need --dedup; adds need
                             // --add-via-api; --no-write disables all mutations.
                             let total_actions: usize = outcome.resolutions.iter().map(|r| r.plan.len()).sum();
-                            let planned = resolve::collect_planned_actions(&outcome, !opts.no_write, opts.dedup, opts.add_via_api);
-                            let mut write_outcome: Option<resolve::WriteOutcome> = None;
-                            if !planned.is_empty() {
-                                let wo = resolve::apply_writes(&api, &planned);
+                            let plan_opts = plan::PlanOptions {
+                                writes_enabled: !opts.no_write,
+                                allow_deletes: opts.dedup,
+                                allow_adds: opts.add_via_api,
+                            };
+                            let mut write_outcome: Option<plan::WriteOutcome> = None;
+                            if run.plan().has_selected_actions(&plan_opts) {
+                                let wo = run.plan().apply(&api, &plan_opts);
                                 for w in &wo.warnings {
                                     eprintln!("Warning: {}", w);
                                 }
@@ -191,19 +181,19 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(path) = &opts.audit_log
                                 && (!outcome.resolutions.is_empty() || write_outcome.is_some())
                             {
-                                let mut rows = resolve::audit_rows(&outcome);
+                                let mut rows = plan::audit_rows(&outcome);
                                 if let Some(wo) = &write_outcome {
-                                    rows.extend(resolve::write_audit_rows(wo));
+                                    rows.extend(plan::write_audit_rows(wo));
                                 }
-                                resolve::save_audit_rows(&rows, path)?;
+                                plan::save_audit_rows(&rows, path)?;
                                 println!("Audit log written to {}", path);
                             }
 
-                            skip_cleaned_indices = outcome.skip_sg_indices;
+                            run.extend_skip(outcome.skip_sg_indices.clone());
                             // Rows successfully added via the API stay out of the
                             // CSV export; failed adds remain in it as fallback.
                             if let Some(wo) = &write_outcome {
-                                skip_cleaned_indices.extend(wo.added_sg_indices());
+                                run.extend_skip(wo.added_sg_indices());
                             }
                         }
                     }
@@ -213,23 +203,15 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            let filtered: Vec<(usize, utils::StorygraphRow)> = indexed_storygraph_rows
-                .into_iter()
-                .enumerate()
-                .filter(|(i, _)| !skip_cleaned_indices.contains(i))
-                .map(|(_, (idx, row))| (idx, row))
-                .collect();
-            let export_rows = find_hardcover_missing_books(cleaned_target_rows, filtered);
-            let source_indices = selected_source_indices(&export_rows);
-            save_hardcover_export(&storygraph_csv, &source_indices, &output_filename)?;
-            println!("Exported {} books to {}", export_rows.len(), output_filename);
-            // The export is never blocked by write failures; exit non-zero only
-            // when writes were requested and every single one failed.
-            if all_writes_failed {
-                eprintln!("All requested API writes failed; the CSV export was still written.");
-                std::process::exit(1);
-            }
+            run.export()?
         }
+    };
+    println!("Exported {} books to {}", exported, output_filename);
+    // The export is never blocked by write failures; exit non-zero only
+    // when writes were requested and every single one failed.
+    if all_writes_failed {
+        eprintln!("All requested API writes failed; the CSV export was still written.");
+        std::process::exit(1);
     }
 
     Ok(())

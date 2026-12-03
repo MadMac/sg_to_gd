@@ -1,4 +1,5 @@
 use sg_to_gd::hardcover_api::*;
+use sg_to_gd::plan::*;
 use sg_to_gd::resolve::*;
 use sg_to_gd::utils::*;
 use std::cell::RefCell;
@@ -657,14 +658,14 @@ fn outcome_with_plan() -> ResolveOutcome {
 #[test]
 fn test_collect_planned_actions_gating() {
     let outcome = outcome_with_plan();
-    assert!(collect_planned_actions(&outcome, false, true, true).is_empty(), "--no-write: nothing");
-    let no_del = collect_planned_actions(&outcome, true, false, false);
+    assert!(Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: false, allow_deletes: true, allow_adds: true }).is_empty(), "--no-write: nothing");
+    let no_del = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: false, allow_adds: false });
     assert_eq!(no_del.len(), 1);
     assert!(matches!(no_del[0].action, PlanAction::SwitchEdition { .. }), "deletes need --dedup, adds need --add-via-api");
-    let no_add = collect_planned_actions(&outcome, true, true, false);
+    let no_add = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: false });
     assert_eq!(no_add.len(), 2, "switch + delete, no add");
     assert!(no_add.iter().all(|p| !p.action.is_add()));
-    let all = collect_planned_actions(&outcome, true, true, true);
+    let all = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
     assert_eq!(all.len(), 3);
 }
 
@@ -672,8 +673,8 @@ fn test_collect_planned_actions_gating() {
 fn test_apply_writes_success_is_sequential_and_audited() {
     let api = FakeApi::new();
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true);
-    let wo = apply_writes(&api, &planned);
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 3);
     assert_eq!(wo.applied, 3);
     assert_eq!(wo.failed, 0);
@@ -708,8 +709,8 @@ fn test_apply_writes_scope_rejection_disables_rest_of_run() {
     let mut api = FakeApi::new();
     api.fail_writes = Some(ApiError::new("insufficient_scope (missing scope: write:library)", Some(403)));
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true);
-    let wo = apply_writes(&api, &planned);
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 1, "after a scope rejection no further writes are attempted");
     assert_eq!(wo.applied, 0);
     assert_eq!(wo.failed, 1);
@@ -730,8 +731,8 @@ fn test_apply_writes_other_failure_continues() {
     // emulate per-action failure by failing everything and checking the second is still attempted (only scope 403 disables)
     api.fail_writes = Some(ApiError::new("HTTP 500: boom", Some(500)));
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true);
-    let wo = apply_writes(&api, &planned);
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 3, "non-scope failures do not disable the run");
     assert_eq!(wo.failed, 3);
     assert!(wo.warnings.iter().all(|w| !w.contains("disabled")));
@@ -745,7 +746,7 @@ fn test_apply_writes_add_dedups_by_book_and_failed_add_stays_exportable() {
         PlannedAction { sg_index: 0, title: "T".to_string(), isbn: "1".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
         PlannedAction { sg_index: 1, title: "T".to_string(), isbn: "2".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
     ];
-    let wo = apply_writes(&api, &planned);
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 1, "one insert per book per run");
     assert_eq!(wo.applied, 1);
     assert_eq!(wo.skipped, 1, "the duplicate add is skipped");
@@ -756,7 +757,7 @@ fn test_apply_writes_add_dedups_by_book_and_failed_add_stays_exportable() {
     // book is then attempted (and may succeed), and neither row is excluded
     let mut api = FakeApi::new();
     api.fail_writes = Some(ApiError::new("HTTP 500: boom", Some(500)));
-    let wo = apply_writes(&api, &planned);
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 2, "failed add does not block the duplicate's attempt");
     assert_eq!(wo.applied, 0);
     assert!(wo.results.iter().all(|r| !r.ok), "failed adds stay in the CSV export");
@@ -770,7 +771,7 @@ fn test_apply_writes_duplicate_add_audit_reads_skipped_not_applied() {
         PlannedAction { sg_index: 0, title: "T".to_string(), isbn: "1".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
         PlannedAction { sg_index: 1, title: "T".to_string(), isbn: "2".to_string(), action: PlanAction::Add { book_id: 42, edition_id: 200, label: "L".to_string() } },
     ];
-    let wo = apply_writes(&api, &planned);
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 1, "one insert per Book per run");
     assert_eq!(wo.applied, 1);
     assert_eq!(wo.skipped, 1);
@@ -843,11 +844,11 @@ fn test_batch_lowest_id_wins_when_several_editions_carry_isbn() {
 #[test]
 fn test_describe_includes_from_link_and_delete_data_loss_note() {
     let sw = PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "L".to_string() };
-    let d = sw.describe();
+    let d = sw.describe(true);
     assert!(d.contains("hardcover.app/id/edition/100"), "from-edition link: {}", d);
     assert!(d.contains("hardcover.app/id/edition/200"), "to-edition link: {}", d);
     let del = PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 };
-    let dd = del.describe();
+    let dd = del.describe(true);
     assert!(dd.contains("rating/review"), "delete evidence states the data loss: {}", dd);
     assert!(dd.contains("journal survives"), "{}", dd);
 }
@@ -860,15 +861,15 @@ fn test_describe_short_has_no_links_for_preview_rows() {
         PlanAction::Add { book_id: 42, edition_id: 200, label: "Book — Paperback".to_string() },
     ];
     for a in &actions {
-        let short = a.describe_short();
+        let short = a.describe(false);
         assert!(!short.contains("http"), "preview rows must not carry links: {}", short);
         assert!(!short.contains("hardcover.app"), "preview rows must not carry links: {}", short);
         // the full describe keeps the permanent links for the audit log
-        assert!(a.describe().contains("hardcover.app"), "audit text keeps links: {}", a.describe());
+        assert!(a.describe(true).contains("hardcover.app"), "audit text keeps links: {}", a.describe(true));
     }
-    assert!(actions[0].describe_short().contains("switch edition of shelf entry 7"));
-    assert!(actions[1].describe_short().contains("delete duplicate shelf entry 8"));
-    assert!(actions[2].describe_short().contains("add to Want to Read: book 42"));
+    assert!(actions[0].describe(false).contains("switch edition of shelf entry 7"));
+    assert!(actions[1].describe(false).contains("delete duplicate shelf entry 8"));
+    assert!(actions[2].describe(false).contains("add to Want to Read: book 42"));
 }
 
 #[test]
@@ -882,8 +883,8 @@ fn test_apply_writes_unsupported_operation_disables_rest_of_run() {
         Some(403),
     ));
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true);
-    let wo = apply_writes(&api, &planned);
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
+    let wo = apply_actions(&api, &planned);
     assert_eq!(wo.attempted, 1, "after the token-level 403 no further writes are attempted");
     assert_eq!(wo.applied, 0);
     assert_eq!(wo.failed, 1);
@@ -897,9 +898,9 @@ fn test_apply_writes_unsupported_operation_disables_rest_of_run() {
 fn test_apply_writes_with_progress_reports_monotonic_steps() {
     let api = FakeApi::new();
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true);
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true });
     let events = RefCell::new(Vec::new());
-    let wo = apply_writes_with_progress(&api, &planned, &|done, total, current| {
+    let wo = apply_actions_with_progress(&api, &planned, &|done, total, current| {
         events.borrow_mut().push((done, total, current.to_string()));
     }, &|| false);
     assert_eq!(wo.applied, 3);
@@ -915,11 +916,11 @@ fn test_apply_writes_cancel_stops_after_current_and_skips_rest() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let api = FakeApi::new();
     let outcome = outcome_with_plan();
-    let planned = collect_planned_actions(&outcome, true, true, true); // 3 actions
+    let planned = Plan::build(&outcome.resolutions).selected_actions(&PlanOptions { writes_enabled: true, allow_deletes: true, allow_adds: true }); // 3 actions
     // Cancel once the first action has completed: the progress callback reports
     // done=1 after it, and the cancel check runs before each subsequent action.
     let done = AtomicUsize::new(0);
-    let wo = apply_writes_with_progress(
+    let wo = apply_actions_with_progress(
         &api,
         &planned,
         &|d, _t, _c| {
