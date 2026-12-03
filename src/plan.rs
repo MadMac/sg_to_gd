@@ -80,9 +80,24 @@ impl PlanAction {
         true
     }
 
-    /// Short, link-free description for on-screen previews (the audit log keeps
-    /// the full `describe()` with permanent links).
-    pub fn describe_short(&self) -> String {
+    /// One-line description of the action. On-screen previews pass
+    /// `with_links: false` (short, link-free); the audit log passes true and
+    /// gets permanent Hardcover links.
+    pub fn describe(&self, with_links: bool) -> String {
+        let edition_ref = |id: i64| {
+            if with_links {
+                format!("{} ({})", id, edition_link(id))
+            } else {
+                id.to_string()
+            }
+        };
+        let book_ref = |id: i64| {
+            if with_links {
+                format!("{} ({})", id, book_link(id))
+            } else {
+                id.to_string()
+            }
+        };
         match self {
             PlanAction::SwitchEdition {
                 user_book_id,
@@ -91,62 +106,37 @@ impl PlanAction {
                 to_label,
             } => format!(
                 "switch edition of shelf entry {} from edition {} to {} ({})",
-                user_book_id, from_edition_id, to_edition_id, to_label
+                user_book_id,
+                edition_ref(*from_edition_id),
+                edition_ref(*to_edition_id),
+                to_label
             ),
             PlanAction::DeleteDuplicate {
                 user_book_id,
                 edition_id,
-            } => format!(
-                "delete duplicate shelf entry {} (edition {})",
-                user_book_id, edition_id
-            ),
+            } => {
+                if with_links {
+                    format!(
+                        "delete duplicate shelf entry {} (edition {}) — irreversible: this row's rating/review/progress are lost (the reading journal survives)",
+                        user_book_id,
+                        edition_ref(*edition_id)
+                    )
+                } else {
+                    format!(
+                        "delete duplicate shelf entry {} (edition {})",
+                        user_book_id, edition_id
+                    )
+                }
+            }
             PlanAction::Add {
                 book_id,
                 edition_id,
                 label,
             } => format!(
                 "add to Want to Read: book {} with edition {} ({})",
-                book_id, edition_id, label
-            ),
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        match self {
-            PlanAction::SwitchEdition {
-                user_book_id,
-                from_edition_id,
-                to_edition_id,
-                to_label,
-            } => format!(
-                "switch edition of shelf entry {} from edition {} ({}) to {} — {} ({})",
-                user_book_id,
-                from_edition_id,
-                edition_link(*from_edition_id),
-                to_edition_id,
-                to_label,
-                edition_link(*to_edition_id)
-            ),
-            PlanAction::DeleteDuplicate {
-                user_book_id,
-                edition_id,
-            } => format!(
-                "delete duplicate shelf entry {} (edition {}, {}) — irreversible: this row's rating/review/progress are lost (the reading journal survives)",
-                user_book_id,
-                edition_id,
-                edition_link(*edition_id)
-            ),
-            PlanAction::Add {
-                book_id,
-                edition_id,
-                label,
-            } => format!(
-                "add to Want to Read: book {} ({}) with edition {} — {} ({})",
-                book_id,
-                book_link(*book_id),
-                edition_id,
-                label,
-                edition_link(*edition_id)
+                book_ref(*book_id),
+                edition_ref(*edition_id),
+                label
             ),
         }
     }
@@ -421,7 +411,7 @@ pub fn apply_actions_with_progress(
             progress(n, total, "");
             continue;
         }
-        progress(n, total, &pa.action.describe_short());
+        progress(n, total, &pa.action.describe(false));
         if writes_disabled {
             out.skipped += 1;
             out.results.push(result_for(
@@ -597,7 +587,7 @@ pub fn write_audit_rows(outcome: &WriteOutcome) -> Vec<AuditRow> {
                 isbn: r.isbn.clone(),
                 kind: r.action.kind_str().to_string(),
                 suggestion: "apply".to_string(),
-                evidence: r.action.describe(),
+                evidence: r.action.describe(true),
                 book_slug: String::new(),
                 edition_id,
                 shelf_status: String::new(),

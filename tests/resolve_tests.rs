@@ -844,11 +844,11 @@ fn test_batch_lowest_id_wins_when_several_editions_carry_isbn() {
 #[test]
 fn test_describe_includes_from_link_and_delete_data_loss_note() {
     let sw = PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "L".to_string() };
-    let d = sw.describe();
+    let d = sw.describe(true);
     assert!(d.contains("hardcover.app/id/edition/100"), "from-edition link: {}", d);
     assert!(d.contains("hardcover.app/id/edition/200"), "to-edition link: {}", d);
     let del = PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 };
-    let dd = del.describe();
+    let dd = del.describe(true);
     assert!(dd.contains("rating/review"), "delete evidence states the data loss: {}", dd);
     assert!(dd.contains("journal survives"), "{}", dd);
 }
@@ -861,15 +861,15 @@ fn test_describe_short_has_no_links_for_preview_rows() {
         PlanAction::Add { book_id: 42, edition_id: 200, label: "Book — Paperback".to_string() },
     ];
     for a in &actions {
-        let short = a.describe_short();
+        let short = a.describe(false);
         assert!(!short.contains("http"), "preview rows must not carry links: {}", short);
         assert!(!short.contains("hardcover.app"), "preview rows must not carry links: {}", short);
         // the full describe keeps the permanent links for the audit log
-        assert!(a.describe().contains("hardcover.app"), "audit text keeps links: {}", a.describe());
+        assert!(a.describe(true).contains("hardcover.app"), "audit text keeps links: {}", a.describe(true));
     }
-    assert!(actions[0].describe_short().contains("switch edition of shelf entry 7"));
-    assert!(actions[1].describe_short().contains("delete duplicate shelf entry 8"));
-    assert!(actions[2].describe_short().contains("add to Want to Read: book 42"));
+    assert!(actions[0].describe(false).contains("switch edition of shelf entry 7"));
+    assert!(actions[1].describe(false).contains("delete duplicate shelf entry 8"));
+    assert!(actions[2].describe(false).contains("add to Want to Read: book 42"));
 }
 
 #[test]

@@ -134,21 +134,21 @@ fn test_handle_key_enter_selects_file() {
 #[test]
 fn test_handle_key_enter_toggles_book() {
     let mut app = create_test_app();
-    app.run.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
     
-    assert!(app.run.export_rows[0].selected);
+    assert!(app.run.export_rows()[0].selected);
     handle_key(&mut app, KeyCode::Enter);
-    assert!(!app.run.export_rows[0].selected);
+    assert!(!app.run.export_rows()[0].selected);
 }
 
 #[test]
 fn test_handle_key_enter_accepts_match() {
     let mut app = create_test_app();
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -157,7 +157,7 @@ fn test_handle_key_enter_accepts_match() {
     
     handle_key(&mut app, KeyCode::Enter);
     // accept = accept the recommendation; no API answer -> CSV default Skip
-    assert_eq!(app.run.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1);
 }
 
@@ -190,7 +190,7 @@ fn test_handle_key_down_file_selection() {
 #[test]
 fn test_handle_key_down_results() {
     let mut app = create_test_app();
-    app.run.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
         ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
@@ -204,7 +204,7 @@ fn test_handle_key_down_results() {
 #[test]
 fn test_handle_key_down_duplicate_review() {
     let mut app = create_test_app();
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -233,7 +233,7 @@ fn test_handle_key_up_file_selection() {
 #[test]
 fn test_handle_key_up_results() {
     let mut app = create_test_app();
-    app.run.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
         ExportRow::new("2".to_string(), "to-read".to_string(), Some("Book 2".to_string()), Some("Author 2".to_string()), 0),
     ];
@@ -247,7 +247,7 @@ fn test_handle_key_up_results() {
 #[test]
 fn test_handle_key_up_duplicate_review() {
     let mut app = create_test_app();
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -282,15 +282,15 @@ fn test_handle_key_tab_switches_selection() {
 #[test]
 fn test_handle_key_space_toggles_book() {
     let mut app = create_test_app();
-    app.run.export_rows = vec![
+    *app.run.export_rows_mut() = vec![
         ExportRow::new("1".to_string(), "to-read".to_string(), Some("Book 1".to_string()), Some("Author 1".to_string()), 0),
     ];
     app.results_list_state.select(Some(0));
     app.screen = Screen::Results;
     
-    assert!(app.run.export_rows[0].selected);
+    assert!(app.run.export_rows()[0].selected);
     handle_key(&mut app, KeyCode::Char(' '));
-    assert!(!app.run.export_rows[0].selected);
+    assert!(!app.run.export_rows()[0].selected);
 }
 
 #[test]
@@ -309,7 +309,7 @@ fn test_handle_key_space_no_effect_outside_results() {
 #[test]
 fn test_handle_key_y_accepts_match() {
     let mut app = create_test_app();
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -318,7 +318,7 @@ fn test_handle_key_y_accepts_match() {
     
     handle_key(&mut app, KeyCode::Char('y'));
     // accept = accept the recommendation; no API answer -> CSV default Skip
-    assert_eq!(app.run.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1); // Moves to next
 }
 
@@ -329,7 +329,7 @@ fn test_handle_key_y_accepts_match() {
 #[test]
 fn test_handle_key_n_skips_match() {
     let mut app = create_test_app();
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
         FuzzyMatch { storygraph_index: 1, target_index: 1, similarity_score: 0.90 },
     ];
@@ -337,7 +337,7 @@ fn test_handle_key_n_skips_match() {
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('n'));
-    assert_eq!(app.run.resolutions.get(&0), Some(&DuplicateResolution::SkipStorygraph));
+    assert_eq!(app.run.resolutions().get(&0), Some(&DuplicateResolution::SkipStorygraph));
     assert_eq!(app.current_match_index, 1); // Moves to next
 }
 
@@ -348,15 +348,15 @@ fn test_handle_key_n_skips_match() {
 #[test]
 fn test_handle_key_a_accepts_all() {
     let mut app = create_test_app();
-    app.run.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
-    app.run.storygraph_rows = vec![
+    ]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "2222222222".to_string(),
             read_status: "to-read".to_string(),
@@ -369,8 +369,8 @@ fn test_handle_key_a_accepts_all() {
             title: Some("Book Three".to_string()),
             author: Some("Author Three".to_string()),
         }
-    ];
-    app.run.fuzzy_matches = vec![
+    ]);
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
         FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
     ];
@@ -379,8 +379,8 @@ fn test_handle_key_a_accepts_all() {
     handle_key(&mut app, KeyCode::Char('a'));
     // Accept-all = accept all recommendations; no API answers -> CSV default Skip
     assert_eq!(app.screen, Screen::Results);
-    assert!(app.run.export_rows.is_empty());
-    assert!(app.run.resolutions.is_empty());
+    assert!(app.run.export_rows().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 // ============================================================================
@@ -390,23 +390,23 @@ fn test_handle_key_a_accepts_all() {
 #[test]
 fn test_handle_key_s_skips_all_duplicate_review() {
     let mut app = create_test_app();
-    app.run.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
-    app.run.storygraph_rows = vec![
+    ]);
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "2222222222".to_string(),
             read_status: "to-read".to_string(),
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         }
-    ];
-    app.run.fuzzy_matches = vec![
+    ]);
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 95.0 },
         FuzzyMatch { storygraph_index: 1, target_index: 0, similarity_score: 90.0 },
     ];
@@ -415,8 +415,8 @@ fn test_handle_key_s_skips_all_duplicate_review() {
     handle_key(&mut app, KeyCode::Char('s'));
     // Skipping all continues straight to Results with no books
     assert_eq!(app.screen, Screen::Results);
-    assert!(app.run.export_rows.is_empty());
-    assert!(app.run.resolutions.is_empty());
+    assert!(app.run.export_rows().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 // ============================================================================
@@ -428,35 +428,35 @@ fn test_handle_key_c_applies_resolutions() {
     let mut app = create_test_app();
     
     // Set up for duplicate review
-    app.run.goodreads_rows = vec![
+    app.run.set_goodreads_rows_for_test(vec![
         GoodreadsRow {
             title: Some("Book One".to_string()),
             author: Some("Author One".to_string()),
             isbn: "1111111111".to_string(),
             isbn13: "".to_string(),
         }
-    ];
+    ]);
     
-    app.run.storygraph_rows = vec![
+    app.run.set_storygraph_rows_for_test(vec![
         StorygraphRow {
             isbn: "2222222222".to_string(),
             read_status: "to-read".to_string(),
             title: Some("Book Two".to_string()),
             author: Some("Author Two".to_string()),
         }
-    ];
+    ]);
     
-    app.run.fuzzy_matches = vec![
+    *app.run.fuzzy_matches_mut() = vec![
         FuzzyMatch { storygraph_index: 0, target_index: 0, similarity_score: 0.95 },
     ];
     
-    app.run.resolutions.insert(0, DuplicateResolution::KeepBoth);
+    app.run.resolutions_mut().insert(0, DuplicateResolution::KeepBoth);
     app.screen = Screen::DuplicateReview;
     
     handle_key(&mut app, KeyCode::Char('c'));
     assert_eq!(app.screen, Screen::Results);
-    assert!(app.run.fuzzy_matches.is_empty());
-    assert!(app.run.resolutions.is_empty());
+    assert!(app.run.fuzzy_matches().is_empty());
+    assert!(app.run.resolutions().is_empty());
 }
 
 // ============================================================================
@@ -491,9 +491,9 @@ fn test_handle_key_e_and_d_toggle_plan_actions_on_review() {
     app.current_match_index = 0;
     // defaults: switch and delete both on (dedup is default-on)
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(!app.run.plan.action_selected(0, 1, &app.run.api_resolutions[0].plan[1]), "d toggles the delete off");
+    assert!(!app.run.plan().action_selected(0, 1, &app.run.api_resolutions()[0].plan[1]), "d toggles the delete off");
     handle_key(&mut app, KeyCode::Char('e'));
-    assert!(!app.run.plan.action_selected(0, 0, &app.run.api_resolutions[0].plan[0]), "e toggles the switch off");
+    assert!(!app.run.plan().action_selected(0, 0, &app.run.api_resolutions()[0].plan[0]), "e toggles the switch off");
 }
 
 #[test]
@@ -502,7 +502,7 @@ fn test_handle_key_e_d_ignored_outside_review() {
     app.screen = Screen::FileSelection;
     handle_key(&mut app, KeyCode::Char('e'));
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(app.run.plan.is_empty());
+    assert!(app.run.plan().is_empty());
 }
 
 #[test]
@@ -529,10 +529,10 @@ fn test_handle_key_x_toggles_add_action_on_review() {
     }]);
     app.current_match_index = 0;
     // adds are pre-selected by default
-    let plan = app.run.api_resolutions[0].plan.clone();
+    let plan = app.run.api_resolutions()[0].plan.clone();
     assert!(app.plan_action_selected(0, 0, &plan[0]));
     handle_key(&mut app, KeyCode::Char('x'));
-    assert!(!app.run.plan.action_selected(0, 0, &app.run.api_resolutions[0].plan[0]), "x toggles the add off");
+    assert!(!app.run.plan().action_selected(0, 0, &app.run.api_resolutions()[0].plan[0]), "x toggles the add off");
 }
 
 // ============================================================================
@@ -557,13 +557,13 @@ fn test_handle_key_question_mark_toggles_help() {
 fn test_handle_key_w_and_d_toggle_run_options_on_file_selection() {
     let mut app = create_test_app();
     app.screen = Screen::FileSelection;
-    assert!(app.run.writes_enabled && app.run.dedup_enabled);
+    assert!(app.run.writes_enabled() && app.run.dedup_enabled());
     handle_key(&mut app, KeyCode::Char('w'));
-    assert!(!app.run.writes_enabled, "w opts out of all writes");
-    assert!(app.run.dedup_enabled);
+    assert!(!app.run.writes_enabled(), "w opts out of all writes");
+    assert!(app.run.dedup_enabled());
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(!app.run.dedup_enabled, "d opts out of dedup deletes");
-    assert!(!app.run.writes_enabled);
+    assert!(!app.run.dedup_enabled(), "d opts out of dedup deletes");
+    assert!(!app.run.writes_enabled());
 }
 
 #[test]
@@ -572,7 +572,7 @@ fn test_handle_key_preview_confirm_and_back() {
     let mut app = create_test_app();
     app.target = Target::Hardcover;
     app.screen = Screen::PlanPreview;
-    app.run.api_ran = true;
+    app.run.set_api_ran(true);
     app.set_api_resolutions(vec![ApiResolution {
         sg_index: 0,
         isbn: "2222222222".to_string(),
@@ -589,19 +589,19 @@ fn test_handle_key_preview_confirm_and_back() {
         link: None,
         plan: vec![PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "t".to_string() }],
     }]);
-    app.run.storygraph_rows = vec![StorygraphRow {
+    app.run.set_storygraph_rows_for_test(vec![StorygraphRow {
         isbn: "2222222222".to_string(),
         read_status: "to-read".to_string(),
         title: Some("Book Two".to_string()),
         author: Some("Author Two".to_string()),
-    }];
-    app.run.storygraph_raw_indices = vec![0];
-    app.run.hardcover_rows = vec![HardcoverRow {
+    }]);
+    app.run.set_storygraph_raw_indices_for_test(vec![0]);
+    app.run.set_hardcover_rows_for_test(vec![HardcoverRow {
         title: Some("Book One".to_string()),
         author: Some("Author One".to_string()),
         isbn: "1111111111".to_string(),
         isbn13: String::new(),
-    }];
+    }]);
     // local fake API so no real network call happens (a .env token may exist)
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -622,7 +622,7 @@ fn test_handle_key_preview_confirm_and_back() {
             break;
         }
     });
-    app.run.api_override = Some(("test-token".to_string(), format!("http://{}/v1/graphql", addr)));
+    app.run.set_api_override(Some(("test-token".to_string(), format!("http://{}/v1/graphql", addr))));
 
     // b goes back to the review without applying
     handle_key(&mut app, KeyCode::Char('b'));
@@ -633,10 +633,10 @@ fn test_handle_key_preview_confirm_and_back() {
     // Enter on the preview starts the background apply (progress screen, no freeze)
     handle_key(&mut app, KeyCode::Enter);
     assert_eq!(app.screen, Screen::ApplyingWrites);
-    assert!(app.run.writes_pending);
+    assert!(app.run.writes_pending());
     // the main loop polls the worker; when done we land on Results
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while app.run.writes_pending && std::time::Instant::now() < deadline {
+    while app.run.writes_pending() && std::time::Instant::now() < deadline {
         app.poll_writes_result();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -648,11 +648,11 @@ fn test_handle_key_esc_cancels_applying_writes_without_quitting() {
     let mut app = create_test_app();
     app.target = Target::Hardcover;
     app.screen = Screen::ApplyingWrites;
-    app.run.writes_pending = true;
-    app.run.writes_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    app.run.set_writes_pending_for_test(true);
+    app.run.set_writes_cancel_for_test(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     handle_key(&mut app, KeyCode::Esc);
     assert!(app.running, "Esc cancels the apply instead of quitting mid-run");
-    assert!(app.run.writes_cancel.as_ref().unwrap().load(std::sync::atomic::Ordering::Relaxed), "cancel flag set: in-flight write finishes, rest skipped");
+    assert!(app.run.writes_cancelled_for_test(), "cancel flag set: in-flight write finishes, rest skipped");
     handle_key(&mut app, KeyCode::Char('q'));
     assert!(app.running, "q also cancels here, not quits");
 }
@@ -663,7 +663,7 @@ fn test_handle_key_up_down_scrolls_plan_preview() {
     let mut app = create_test_app();
     app.target = Target::Hardcover;
     app.screen = Screen::PlanPreview;
-    app.run.api_ran = true;
+    app.run.set_api_ran(true);
     let mk = |i: usize| ApiResolution {
         sg_index: i,
         isbn: format!("isbn{}", i),

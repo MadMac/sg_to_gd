@@ -60,13 +60,13 @@ fn load_computes_fuzzy_matches_and_export_skips_csv_matches() {
     let (target, sg) = write_files(dir.path());
     let mut run = Run::new(Target::Hardcover, target, sg, None);
     run.load().unwrap();
-    assert_eq!(run.hardcover_rows.len(), 1);
-    assert_eq!(run.storygraph_rows.len(), 2);
-    assert_eq!(run.storygraph_raw_indices, vec![0, 1]);
+    assert_eq!(run.hardcover_rows().len(), 1);
+    assert_eq!(run.storygraph_rows().len(), 2);
+    assert_eq!(run.storygraph_raw_indices(), vec![0, 1]);
 
-    run.export_with_skip();
-    assert_eq!(run.export_rows.len(), 1, "Book One is in the CSV by ISBN");
-    assert_eq!(run.export_rows[0].title, Some("Book Two".to_string()));
+    run.build_export();
+    assert_eq!(run.export_rows().len(), 1, "Book One is in the CSV by ISBN");
+    assert_eq!(run.export_rows()[0].title, Some("Book Two".to_string()));
 }
 
 #[test]
@@ -94,13 +94,45 @@ fn resolve_now_builds_plan_and_skip_then_export_excludes_shelf_hits() {
     // Book Two resolves as a shelf hit via the live shelf check; Book One's
     // ISBN is in the CSV so it gets no resolution.
     let outcome = run.resolve_now(&api);
-    assert!(run.api_ran);
+    assert!(run.api_ran());
     assert_eq!(outcome.skip_sg_indices, vec![1], "shelf hit skipped from export");
-    assert!(!run.plan.is_empty() == false || true);
+    assert!(!run.api_resolutions().is_empty(), "resolution stored on the run");
+    assert!(run.plan().is_empty(), "a plain shelf hit carries no planned writes");
 
-    run.pending_skip = outcome.skip_sg_indices.clone();
-    run.export_with_skip();
-    assert!(run.export_rows.is_empty(), "both rows excluded: {:?}", run.export_rows.len());
+    run.extend_skip(outcome.skip_sg_indices.clone());
+    run.build_export();
+    assert!(run.export_rows().is_empty(), "both rows excluded: {:?}", run.export_rows().len());
+}
+
+#[test]
+fn run_interface_and_cli_binary_produce_the_same_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, sg) = write_files(dir.path());
+
+    // CLI adapter: run the binary on the same files
+    let mut cmd = assert_cmd::Command::cargo_bin("sg_to_gd").unwrap();
+    let out = cmd
+        .args(["hardcover", &target, &sg, "--no-api"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let cli_count: usize = stdout
+        .trim()
+        .strip_prefix("Exported ")
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .expect("CLI prints 'Exported N books to ...'");
+
+    // TUI-side adapter: drive the same Run interface
+    let mut run = Run::new(Target::Hardcover, target, sg, None);
+    run.load().unwrap();
+    run.build_export();
+    let run_rows: Vec<Option<String>> = run.export_rows().iter().map(|r| r.title.clone()).collect();
+
+    assert_eq!(run_rows.len(), cli_count, "same row count: CLI={} Run={:?}", cli_count, run_rows);
+    assert_eq!(run_rows, vec![Some("Book Two".to_string())]);
 }
 
 #[test]
@@ -117,7 +149,7 @@ fn goodreads_run_exports_missing_books() {
         None,
     );
     run.load().unwrap();
-    run.export_with_skip();
-    assert_eq!(run.export_rows.len(), 1);
-    assert_eq!(run.export_rows[0].title, Some("Book Two".to_string()));
+    run.build_export();
+    assert_eq!(run.export_rows().len(), 1);
+    assert_eq!(run.export_rows()[0].title, Some("Book Two".to_string()));
 }

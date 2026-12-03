@@ -1,4 +1,4 @@
-use crate::plan::{Plan, PlanAction, PlanKind, PlannedAction};
+use crate::plan::{PlanAction, PlanKind, PlannedAction};
 use crate::resolve::ApiResolution;
 use crate::run::Run;
 use crate::utils::{DuplicateResolution, Target, get_csv_files_in_directory};
@@ -146,9 +146,9 @@ impl App {
             }
             Screen::Results => {
                 if let Some(selected) = self.results_list_state.selected() {
-                    let new_selection = selected.saturating_add(1).min(self.run.export_rows.len().saturating_sub(1));
+                    let new_selection = selected.saturating_add(1).min(self.run.export_rows().len().saturating_sub(1));
                     self.results_list_state.select(Some(new_selection));
-                } else if !self.run.export_rows.is_empty() {
+                } else if !self.run.export_rows().is_empty() {
                     self.results_list_state.select(Some(0));
                 }
             }
@@ -211,8 +211,8 @@ impl App {
 
     pub fn toggle_book_selection(&mut self) {
         if let Some(selected) = self.results_list_state.selected() {
-            if selected < self.run.export_rows.len() {
-                self.run.export_rows[selected].selected = !self.run.export_rows[selected].selected;
+            if selected < self.run.export_rows().len() {
+                self.run.export_rows_mut()[selected].selected = !self.run.export_rows()[selected].selected;
             }
         }
     }
@@ -221,7 +221,7 @@ impl App {
     /// worker (Hardcover mode). Screen advancement happens in
     /// finish_processing / poll_api_result.
     pub fn process_files(&mut self) -> Result<(), String> {
-        if self.run.api_pending {
+        if self.run.api_pending() {
             return Ok(()); // API fallback still running; poll_api_result will finish
         }
         let target_file = self.target_file.clone().ok_or("No target file selected")?;
@@ -230,16 +230,15 @@ impl App {
         self.status = AppStatus::LoadingGoodreads;
         self.progress = 0;
 
-        self.run.target = self.target;
-        self.run.target_file = target_file;
-        self.run.storygraph_file = sg_file;
+        self.run.set_target(self.target);
+        self.run.set_files(target_file, sg_file);
         self.run.load()?;
 
         self.progress = 75;
         self.status = AppStatus::LoadingStorygraph;
         self.run.start_api_fallback();
 
-        if self.run.api_pending {
+        if self.run.api_pending() {
             self.status = AppStatus::ResolvingApi;
             self.message = "Resolving ISBNs via the Hardcover API...".to_string();
             return Ok(());
@@ -252,12 +251,12 @@ impl App {
     /// Decide the next screen once CSV matching (and any API fallback) is done.
     fn finish_processing(&mut self) {
         self.progress = 100;
-        if !self.run.fuzzy_matches.is_empty() || !self.run.api_review_items().is_empty() {
+        if !self.run.fuzzy_matches().is_empty() || !self.run.api_review_items().is_empty() {
             self.current_match_index = 0;
             self.status = AppStatus::Complete;
             self.screen = Screen::DuplicateReview;
         } else {
-            self.run.export_with_skip();
+            self.run.build_export();
             self.status = AppStatus::Complete;
             self.screen = Screen::Results;
         }
@@ -272,7 +271,7 @@ impl App {
         // Pre-seed fuzzy match resolutions from API suggestions
         let seeds: Vec<(usize, DuplicateResolution)> = self
             .run
-            .fuzzy_matches
+            .fuzzy_matches()
             .iter()
             .enumerate()
             .filter_map(|(mi, m)| {
@@ -282,7 +281,7 @@ impl App {
             })
             .collect();
         for (mi, s) in seeds {
-            self.run.resolutions.insert(mi, s);
+            self.run.resolutions_mut().insert(mi, s);
         }
         // Pre-seed API review items with their suggestion
         let suggestions: Vec<DuplicateResolution> = self
@@ -292,7 +291,7 @@ impl App {
             .map(|r| r.suggestion)
             .collect();
         for (i, s) in suggestions.into_iter().enumerate() {
-            self.run.api_verdicts.insert(i, s);
+            self.run.api_verdicts_mut().insert(i, s);
         }
         if self.screen == Screen::DuplicateReview {
             self.current_match_index = 0;
@@ -303,12 +302,14 @@ impl App {
 
     /// Global opt-out for the destructive duplicate-entry deletions (default on).
     pub fn toggle_dedup(&mut self) {
-        self.run.dedup_enabled = !self.run.dedup_enabled;
+        let d = !self.run.dedup_enabled();
+        self.run.set_dedup_enabled(d);
     }
 
     /// Global opt-out for all API writes (default on).
     pub fn toggle_writes(&mut self) {
-        self.run.writes_enabled = !self.run.writes_enabled;
+        let w = !self.run.writes_enabled();
+        self.run.set_writes_enabled(w);
     }
 
     /// `?` help overlay.
@@ -319,16 +320,16 @@ impl App {
     /// Toggle the read-only Hardcover API fallback for this run. On the review
     /// screen the resolution is re-run (or cleared) in the background.
     pub fn toggle_api_fallback(&mut self) {
-        self.run.api_enabled = !self.run.api_enabled;
+        let a = !self.run.api_enabled();
+        self.run.set_api_enabled(a);
         if self.screen == Screen::DuplicateReview {
             self.current_match_index = 0;
             self.run.start_api_fallback();
-            if !self.run.api_pending {
+            if !self.run.api_pending() {
                 // fallback disabled or no token: back to pure CSV review
-                self.run.api_resolutions.clear();
-                self.run.api_warnings.clear();
-                self.run.api_verdicts.clear();
-                self.run.resolutions.clear();
+                self.run.api_resolutions_mut().clear();
+                self.run.api_verdicts_mut().clear();
+                self.run.resolutions_mut().clear();
             }
         }
     }
@@ -336,9 +337,7 @@ impl App {
     /// Set the API resolutions and rebuild the Plan from them (test seam).
     #[allow(dead_code)]
     pub fn set_api_resolutions(&mut self, resolutions: Vec<ApiResolution>) {
-        self.run.plan = Plan::build(&resolutions);
-        self.run.api_resolutions = resolutions;
-        self.run.api_ran = true;
+        self.run.set_api_resolutions(resolutions);
     }
 
     /// Total review items: fuzzy matches followed by API review items.
@@ -358,34 +357,40 @@ impl App {
 
     /// Whether a planned write action is selected (default: yes).
     pub fn plan_action_selected(&self, sg_index: usize, action_idx: usize, action: &PlanAction) -> bool {
-        self.run.plan.action_selected(sg_index, action_idx, action)
+        self.run.plan().action_selected(sg_index, action_idx, action)
     }
 
     /// Toggle all plan actions of the current review item of the given kind
     /// (switch / delete / add).
     pub fn toggle_plan_actions(&mut self, kind: PlanKind) {
-        let Some(r) = self.run.item_resolution_at(self.current_match_index) else { return };
-        let sg_index = r.sg_index;
-        self.run.plan.toggle_kind(sg_index, kind);
+        let Some(sg_index) = self
+            .run
+            .item_resolution_at(self.current_match_index)
+            .map(|r| r.sg_index)
+        else {
+            return;
+        };
+        self.run.plan_mut().toggle_kind(sg_index, kind);
     }
 
     /// Every planned write action that is selected and enabled under the current
     /// run options (writes opt-out, dedup opt-out).
     pub fn selected_planned_actions(&self) -> Vec<PlannedAction> {
         let opts = self.run.plan_options();
-        self.run.plan.selected_actions(&opts)
+        self.run.plan().selected_actions(&opts)
     }
 
     /// True when at least one planned write action is selected and enabled —
     /// only then does the run stop at the plan-preview screen for explicit
     /// confirmation before anything is applied.
     pub fn has_selected_planned_actions(&self) -> bool {
-        self.run.plan.has_selected_actions(&self.run.plan_options())
+        let opts = self.run.plan_options();
+        self.run.plan().has_selected_actions(&opts)
     }
 
     pub fn save_results(&mut self) -> Result<(), String> {
         self.run.save_export()?;
-        let output_file = self.run.output_file.clone().unwrap_or_default();
+        let output_file = self.run.output_file().unwrap_or_default().to_string();
         self.message = format!("Saved to {}", output_file);
         self.status = AppStatus::Complete;
         Ok(())
@@ -472,8 +477,8 @@ impl App {
     /// Leave the review: compute the export skip list, then either show the
     /// plan preview (writes are selected) or finish straight to results.
     pub fn apply_resolutions_and_continue(&mut self) {
-        self.run.target = self.target;
-        self.run.pending_skip = self.run.compute_skip();
+        self.run.set_target(self.target);
+        self.run.apply_verdicts();
         if self.has_selected_planned_actions() {
             self.screen = Screen::PlanPreview;
             self.status = AppStatus::Complete;
@@ -538,12 +543,11 @@ impl App {
     /// Build the export from the pending skip list and move to results. Writes
     /// (if any) have already been applied by the worker by the time this runs.
     fn finish_after_review(&mut self) {
-        self.run.export_with_skip();
+        self.run.build_export();
         self.screen = Screen::Results;
-        self.run.fuzzy_matches.clear();
-        self.run.resolutions.clear();
-        self.run.api_verdicts.clear();
-        self.run.pending_skip.clear();
+        self.run.fuzzy_matches_mut().clear();
+        self.run.resolutions_mut().clear();
+        self.run.api_verdicts_mut().clear();
         self.preview_scroll = 0;
         self.current_match_index = 0;
     }

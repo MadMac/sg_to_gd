@@ -1,11 +1,11 @@
 //! The Run: one Sync pipeline behind a small interface — load the target and
 //! Storygraph CSVs, fuzzy-match, resolve via the read-only API fallback (on a
 //! worker thread in the TUI, synchronously in the CLI), apply review verdicts
-//! to the export skip list, confirm and apply the Plan's writes, and build the
-//! export. The TUI app state and the CLI mode are two adapters driving the same
-//! Run; thread/channel plumbing is an implementation detail behind poll.
+//! to the export skip list, confirm and apply the Plan's writes, and export.
+//! The TUI app state and the CLI mode are two adapters driving the same Run;
+//! all fields are private — everything crosses this interface.
 
-use crate::hardcover_api::HttpHardcoverApi;
+use crate::hardcover_api::{HardcoverApi, HttpHardcoverApi};
 use crate::plan::{Plan, PlanOptions, WriteOutcome};
 use crate::resolve::{ApiResolution, ResolutionKind, ResolveOutcome};
 use crate::utils::{
@@ -17,18 +17,18 @@ use crate::utils::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Receiver};
 
 /// Live progress of a background worker, shared with the main thread.
 #[derive(Debug, Default)]
 pub struct WorkerProgress {
     /// Rows resolved/applied so far
-    pub done: std::sync::atomic::AtomicUsize,
+    pub done: AtomicUsize,
     /// Total rows to process
-    pub total: std::sync::atomic::AtomicUsize,
+    pub total: AtomicUsize,
     /// API requests issued so far
-    pub requests: std::sync::atomic::AtomicU64,
+    pub requests: AtomicU64,
 }
 
 impl WorkerProgress {
@@ -41,59 +41,105 @@ impl WorkerProgress {
     }
 }
 
+/// Outcome of one worker poll.
+enum Poll<T> {
+    Pending,
+    Ready(T),
+    Disconnected,
+}
+
+/// One background worker: a pending flag, the result channel, and optional
+/// live progress / in-flight label / cooperative-cancel flag. Both the API
+/// fallback and the write application use this one shape.
+struct Worker<T> {
+    pending: bool,
+    rx: Option<Receiver<T>>,
+    progress: Option<Arc<WorkerProgress>>,
+    current: Option<Arc<Mutex<String>>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<T> Default for Worker<T> {
+    fn default() -> Self {
+        Worker {
+            pending: false,
+            rx: None,
+            progress: None,
+            current: None,
+            cancel: None,
+        }
+    }
+}
+
+impl<T> Worker<T> {
+    fn poll(&mut self) -> Poll<T> {
+        if !self.pending {
+            return Poll::Pending;
+        }
+        let Some(rx) = &self.rx else { return Poll::Pending };
+        match rx.try_recv() {
+            Ok(v) => {
+                self.pending = false;
+                self.rx = None;
+                Poll::Ready(v)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Poll::Pending,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = false;
+                self.rx = None;
+                Poll::Disconnected
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = false;
+        self.rx = None;
+        self.progress = None;
+        self.current = None;
+        self.cancel = None;
+    }
+}
+
 /// One run of the Sync pipeline. Owns all loaded rows, the API fallback
-/// workers, the Plan and its verdicts, the write worker, and the export.
+/// worker, the Plan and its verdicts, the write worker, and the export.
 pub struct Run {
-    pub target: Target,
-    pub target_file: String,
-    pub storygraph_file: String,
+    target: Target,
+    target_file: String,
+    storygraph_file: String,
 
     // Loaded data
-    pub goodreads_rows: Vec<GoodreadsRow>,
-    pub hardcover_rows: Vec<HardcoverRow>,
-    pub storygraph_rows: Vec<StorygraphRow>,
+    goodreads_rows: Vec<GoodreadsRow>,
+    hardcover_rows: Vec<HardcoverRow>,
+    storygraph_rows: Vec<StorygraphRow>,
     /// Raw Storygraph record index for each entry in storygraph_rows
-    /// (position in the unfiltered CSV, matching StorygraphCsv::records)
-    pub storygraph_raw_indices: Vec<usize>,
-    pub storygraph_csv: Option<StorygraphCsv>,
-    pub fuzzy_matches: Vec<FuzzyMatch>,
+    storygraph_raw_indices: Vec<usize>,
+    storygraph_csv: Option<StorygraphCsv>,
+    fuzzy_matches: Vec<FuzzyMatch>,
 
-    // API fallback (read-only) + Plan
-    pub api_enabled: bool,
-    pub api_ran: bool,
-    pub api_resolutions: Vec<ApiResolution>,
-    pub api_warnings: Vec<String>,
-    /// Review verdicts for fuzzy matches, keyed by fuzzy-match index.
-    pub resolutions: HashMap<usize, DuplicateResolution>,
-    /// Verdicts for API review items, keyed by their index in the review-item list.
-    pub api_verdicts: HashMap<usize, DuplicateResolution>,
-    pub plan: Plan,
+    // API fallback worker + Plan + review verdicts
+    api_worker: Worker<ResolveOutcome>,
+    api_enabled: bool,
+    api_ran: bool,
+    api_resolutions: Vec<ApiResolution>,
+    api_warnings: Vec<String>,
+    resolutions: HashMap<usize, DuplicateResolution>,
+    api_verdicts: HashMap<usize, DuplicateResolution>,
+    plan: Plan,
     /// Test seam: (token, endpoint) used instead of env/.env + default endpoint.
-    pub api_override: Option<(String, String)>,
-    pub api_pending: bool,
-    pub api_rx: Option<Receiver<ResolveOutcome>>,
-    pub api_progress: Option<Arc<WorkerProgress>>,
+    api_override: Option<(String, String)>,
 
-    // Canonical-shelf run options + write-application worker
-    /// Global opt-out for the destructive duplicate-entry deletions.
-    pub dedup_enabled: bool,
-    /// Global opt-out for all API writes (edition switch / dedup / add).
-    pub writes_enabled: bool,
-    pub writes_pending: bool,
-    pub writes_rx: Option<Receiver<WriteOutcome>>,
-    pub writes_progress: Option<Arc<WorkerProgress>>,
-    pub writes_current: Option<Arc<Mutex<String>>>,
-    pub writes_cancel: Option<Arc<AtomicBool>>,
-    /// Deselect count computed when the preview was confirmed (for the summary).
-    pub writes_deselected: usize,
-    /// One-line summary of the applied writes.
-    pub write_summary: Option<String>,
+    // Canonical-shelf run options + write worker
+    dedup_enabled: bool,
+    writes_enabled: bool,
+    writes_worker: Worker<WriteOutcome>,
+    writes_deselected: usize,
+    write_summary: Option<String>,
 
     // Export
-    /// Export skip list computed when leaving the review.
-    pub pending_skip: Vec<usize>,
-    pub export_rows: Vec<ExportRow>,
-    pub output_file: Option<String>,
+    pending_skip: Vec<usize>,
+    export_rows: Vec<ExportRow>,
+    output_file: Option<String>,
 }
 
 impl Run {
@@ -113,6 +159,7 @@ impl Run {
             storygraph_raw_indices: Vec::new(),
             storygraph_csv: None,
             fuzzy_matches: Vec::new(),
+            api_worker: Worker::default(),
             api_enabled: true,
             api_ran: false,
             api_resolutions: Vec::new(),
@@ -121,16 +168,9 @@ impl Run {
             api_verdicts: HashMap::new(),
             plan: Plan::default(),
             api_override,
-            api_pending: false,
-            api_rx: None,
-            api_progress: None,
             dedup_enabled: true,
             writes_enabled: true,
-            writes_pending: false,
-            writes_rx: None,
-            writes_progress: None,
-            writes_current: None,
-            writes_cancel: None,
+            writes_worker: Worker::default(),
             writes_deselected: 0,
             write_summary: None,
             pending_skip: Vec::new(),
@@ -138,6 +178,210 @@ impl Run {
             output_file: None,
         }
     }
+
+    // ----- accessors (the only way other modules read Run state) -----
+
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn target(&self) -> Target {
+        self.target
+    }
+    pub fn set_target(&mut self, target: Target) {
+        self.target = target;
+    }
+    pub fn set_files(&mut self, target_file: String, storygraph_file: String) {
+        self.target_file = target_file;
+        self.storygraph_file = storygraph_file;
+    }
+    pub fn goodreads_rows(&self) -> &[GoodreadsRow] {
+        &self.goodreads_rows
+    }
+    pub fn hardcover_rows(&self) -> &[HardcoverRow] {
+        &self.hardcover_rows
+    }
+    pub fn storygraph_rows(&self) -> &[StorygraphRow] {
+        &self.storygraph_rows
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn storygraph_raw_indices(&self) -> &[usize] {
+        &self.storygraph_raw_indices
+    }
+    pub fn fuzzy_matches(&self) -> &[FuzzyMatch] {
+        &self.fuzzy_matches
+    }
+    pub fn fuzzy_matches_mut(&mut self) -> &mut Vec<FuzzyMatch> {
+        &mut self.fuzzy_matches
+    }
+    pub fn export_rows(&self) -> &[ExportRow] {
+        &self.export_rows
+    }
+    pub fn export_rows_mut(&mut self) -> &mut Vec<ExportRow> {
+        &mut self.export_rows
+    }
+    pub fn output_file(&self) -> Option<&str> {
+        self.output_file.as_deref()
+    }
+    pub fn api_enabled(&self) -> bool {
+        self.api_enabled
+    }
+    pub fn set_api_enabled(&mut self, enabled: bool) {
+        self.api_enabled = enabled;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn api_ran(&self) -> bool {
+        self.api_ran
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_api_ran(&mut self, ran: bool) {
+        self.api_ran = ran;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn api_resolutions(&self) -> &[ApiResolution] {
+        &self.api_resolutions
+    }
+    pub fn api_resolutions_mut(&mut self) -> &mut Vec<ApiResolution> {
+        &mut self.api_resolutions
+    }
+    pub fn api_warnings(&self) -> &[String] {
+        &self.api_warnings
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn resolutions(&self) -> &HashMap<usize, DuplicateResolution> {
+        &self.resolutions
+    }
+    pub fn resolutions_mut(&mut self) -> &mut HashMap<usize, DuplicateResolution> {
+        &mut self.resolutions
+    }
+    pub fn api_verdicts(&self) -> &HashMap<usize, DuplicateResolution> {
+        &self.api_verdicts
+    }
+    pub fn api_verdicts_mut(&mut self) -> &mut HashMap<usize, DuplicateResolution> {
+        &mut self.api_verdicts
+    }
+    /// Kept/skipped verdict counts across fuzzy and API review items.
+    pub fn decided_counts(&self) -> (usize, usize) {
+        let count = |m: &HashMap<usize, DuplicateResolution>, v: DuplicateResolution| {
+            m.values().filter(|r| **r == v).count()
+        };
+        (
+            count(&self.resolutions, DuplicateResolution::KeepBoth)
+                + count(&self.api_verdicts, DuplicateResolution::KeepBoth),
+            count(&self.resolutions, DuplicateResolution::SkipStorygraph)
+                + count(&self.api_verdicts, DuplicateResolution::SkipStorygraph),
+        )
+    }
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+    pub fn plan_mut(&mut self) -> &mut Plan {
+        &mut self.plan
+    }
+    pub fn dedup_enabled(&self) -> bool {
+        self.dedup_enabled
+    }
+    pub fn set_dedup_enabled(&mut self, enabled: bool) {
+        self.dedup_enabled = enabled;
+    }
+    pub fn writes_enabled(&self) -> bool {
+        self.writes_enabled
+    }
+    pub fn set_writes_enabled(&mut self, enabled: bool) {
+        self.writes_enabled = enabled;
+    }
+    pub fn api_pending(&self) -> bool {
+        self.api_worker.pending
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn writes_pending(&self) -> bool {
+        self.writes_worker.pending
+    }
+    pub fn api_progress_snapshot(&self) -> (usize, usize, u64) {
+        self.api_worker
+            .progress
+            .as_ref()
+            .map(|p| p.snapshot())
+            .unwrap_or((0, 0, 0))
+    }
+    pub fn writes_progress_snapshot(&self) -> (usize, usize) {
+        self.writes_worker
+            .progress
+            .as_ref()
+            .map(|p| p.snapshot())
+            .map(|(d, t, _r)| (d, t))
+            .unwrap_or((0, 0))
+    }
+    pub fn writes_current_snapshot(&self) -> String {
+        self.writes_worker
+            .current
+            .as_ref()
+            .map(|c| c.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+    pub fn write_summary(&self) -> Option<&str> {
+        self.write_summary.as_deref()
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn api_override(&self) -> Option<&(String, String)> {
+        self.api_override.as_ref()
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_api_override(&mut self, override_: Option<(String, String)>) {
+        self.api_override = override_;
+    }
+
+    // ----- test seams -----
+
+    /// Set the API resolutions and rebuild the Plan from them (test seam).
+    pub fn set_api_resolutions(&mut self, resolutions: Vec<ApiResolution>) {
+        self.plan = Plan::build(&resolutions);
+        self.api_resolutions = resolutions;
+        self.api_ran = true;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_goodreads_rows_for_test(&mut self, rows: Vec<GoodreadsRow>) {
+        self.goodreads_rows = rows;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_hardcover_rows_for_test(&mut self, rows: Vec<HardcoverRow>) {
+        self.hardcover_rows = rows;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_storygraph_rows_for_test(&mut self, rows: Vec<StorygraphRow>) {
+        self.storygraph_rows = rows;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_storygraph_raw_indices_for_test(&mut self, indices: Vec<usize>) {
+        self.storygraph_raw_indices = indices;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_api_pending_for_test(&mut self, pending: bool) {
+        self.api_worker.pending = pending;
+    }
+    /// Install a result channel on the API worker and mark it pending (test seam).
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_api_worker_channel_for_test(&mut self, rx: Receiver<ResolveOutcome>) {
+        self.api_worker.rx = Some(rx);
+        self.api_worker.pending = true;
+    }
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_writes_pending_for_test(&mut self, pending: bool) {
+        self.writes_worker.pending = pending;
+    }
+    /// Install a cooperative-cancel flag on the write worker (test seam).
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn set_writes_cancel_for_test(&mut self, cancel: Arc<AtomicBool>) {
+        self.writes_worker.cancel = Some(cancel);
+    }
+    /// Whether the write worker's cancel flag is set (test seam).
+    #[allow(dead_code)] // used by integration tests via the lib
+    pub fn writes_cancelled_for_test(&self) -> bool {
+        self.writes_worker
+            .cancel
+            .as_ref()
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    // ----- pipeline -----
 
     /// Load and validate both CSVs and compute fuzzy matches.
     pub fn load(&mut self) -> Result<(), String> {
@@ -179,9 +423,7 @@ impl Run {
         self.plan = Plan::default();
         self.write_summary = None;
         self.resolutions.clear();
-        self.api_pending = false;
-        self.api_rx = None;
-        self.api_progress = None;
+        self.api_worker.reset();
         if self.target == Target::Hardcover && self.api_enabled {
             let token = match &self.api_override {
                 Some((token, _)) => Ok(token.clone()),
@@ -214,9 +456,9 @@ impl Run {
                         );
                         let _ = tx.send(outcome);
                     });
-                    self.api_rx = Some(rx);
-                    self.api_progress = Some(progress);
-                    self.api_pending = true;
+                    self.api_worker.rx = Some(rx);
+                    self.api_worker.progress = Some(progress);
+                    self.api_worker.pending = true;
                 }
                 Err(e) => {
                     self.api_warnings.push(e);
@@ -226,38 +468,32 @@ impl Run {
     }
 
     /// Resolve synchronously against the given API adapter (CLI path).
-    pub fn resolve_now(&mut self, api: &dyn crate::hardcover_api::HardcoverApi) -> ResolveOutcome {
-        let outcome = crate::resolve::resolve(api, &self.hardcover_rows, &self.storygraph_rows, &self.fuzzy_matches);
+    pub fn resolve_now(&mut self, api: &dyn HardcoverApi) -> ResolveOutcome {
+        let outcome =
+            crate::resolve::resolve(api, &self.hardcover_rows, &self.storygraph_rows, &self.fuzzy_matches);
         self.apply_api_outcome(outcome.clone());
         outcome
     }
 
-    /// Poll the API fallback worker; returns true when an outcome was applied.
+    /// Poll the API fallback worker; returns true when an outcome arrived
+    /// (applied, or the worker died and a CSV-only warning was recorded).
     pub fn poll_api_result(&mut self) -> bool {
-        if !self.api_pending {
-            return false;
-        }
-        let Some(rx) = &self.api_rx else { return false };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                self.api_pending = false;
-                self.api_rx = None;
+        match self.api_worker.poll() {
+            Poll::Ready(outcome) => {
                 self.apply_api_outcome(outcome);
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.api_pending = false;
-                self.api_rx = None;
+            Poll::Disconnected => {
                 self.api_warnings
                     .push("Hardcover API worker stopped unexpectedly; using CSV-only results".to_string());
                 true
             }
+            Poll::Pending => false,
         }
     }
 
     /// Store an API outcome and build the Plan from it.
-    pub fn apply_api_outcome(&mut self, outcome: ResolveOutcome) {
+    fn apply_api_outcome(&mut self, outcome: ResolveOutcome) {
         self.api_warnings = outcome.warnings;
         self.plan = Plan::build(&outcome.resolutions);
         self.api_resolutions = outcome.resolutions;
@@ -329,9 +565,11 @@ impl Run {
             .unwrap_or(DuplicateResolution::SkipStorygraph)
     }
 
-    /// Compute the export skip list from the review verdicts: fuzzy matches
-    /// skipped by verdict, plus API shelf hits skipped by verdict.
-    pub fn compute_skip(&self) -> Vec<usize> {
+    /// Apply the review verdicts: compute the export skip list (fuzzy matches
+    /// skipped by verdict, plus API shelf hits skipped by verdict) and store
+    /// it as the run's pending skip list. The single place skip indices are
+    /// composed.
+    pub fn apply_verdicts(&mut self) {
         let mut sg_indices_to_skip: Vec<usize> = Vec::new();
         for (match_idx, fuzzy_match) in self.fuzzy_matches.iter().enumerate() {
             match self.resolutions.get(&match_idx) {
@@ -354,23 +592,29 @@ impl Run {
                 sg_indices_to_skip.push(r.sg_index);
             }
         }
-        sg_indices_to_skip
+        self.pending_skip = sg_indices_to_skip;
     }
 
-    /// Build export rows from storygraph_rows, skipping the given cleaned-list
-    /// indices. Respects the target mode and preserves raw record indices.
-    pub fn find_missing_rows_filtered<F: Fn(usize) -> bool>(&self, keep: F) -> Vec<ExportRow> {
+    /// Add indices to the pending export skip list (API shelf hits from the
+    /// CLI resolution, successfully added rows after writes).
+    pub fn extend_skip(&mut self, indices: impl IntoIterator<Item = usize>) {
+        self.pending_skip.extend(indices);
+    }
+
+    /// Build export rows from storygraph_rows, skipping the pending skip list.
+    /// Respects the target mode and preserves raw record indices.
+    fn build_export_rows(&self) -> Vec<ExportRow> {
         match self.target {
             Target::Goodreads => {
                 let filtered: Vec<StorygraphRow> = self.storygraph_rows.iter().enumerate()
-                    .filter(|(idx, _)| keep(*idx))
+                    .filter(|(idx, _)| !self.pending_skip.contains(idx))
                     .map(|(_, row)| row.clone())
                     .collect();
                 find_missing_books(self.goodreads_rows.clone(), filtered)
             }
             Target::Hardcover => {
                 let filtered: Vec<(usize, StorygraphRow)> = self.storygraph_rows.iter().enumerate()
-                    .filter(|(idx, _)| keep(*idx))
+                    .filter(|(idx, _)| !self.pending_skip.contains(idx))
                     .map(|(idx, row)| (self.storygraph_raw_indices[idx], row.clone()))
                     .collect();
                 find_hardcover_missing_books(self.hardcover_rows.clone(), filtered)
@@ -378,11 +622,19 @@ impl Run {
         }
     }
 
-    /// Build the export from the pending skip list.
-    pub fn export_with_skip(&mut self) {
-        self.export_rows =
-            self.find_missing_rows_filtered(|idx| !self.pending_skip.contains(&idx));
+    /// Build the export rows from the pending skip list and pick the output
+    /// filename (no save — the TUI lets the user review before saving).
+    pub fn build_export(&mut self) {
+        self.export_rows = self.build_export_rows();
         self.output_file = Some(generate_output_filename_with_mode(self.target));
+    }
+
+    /// Export: build the export rows from the pending skip list, pick the
+    /// output filename, and save. Returns the number of exported rows.
+    pub fn export(&mut self) -> Result<usize, String> {
+        self.build_export();
+        self.save_export()?;
+        Ok(self.export_rows.len())
     }
 
     /// Save the current export rows to the output file.
@@ -447,40 +699,30 @@ impl Run {
             );
             let _ = tx.send(outcome);
         });
-        self.writes_rx = Some(rx);
-        self.writes_progress = Some(progress);
-        self.writes_current = Some(current);
-        self.writes_cancel = Some(cancel);
-        self.writes_pending = true;
+        self.writes_worker.rx = Some(rx);
+        self.writes_worker.progress = Some(progress);
+        self.writes_worker.current = Some(current);
+        self.writes_worker.cancel = Some(cancel);
+        self.writes_worker.pending = true;
         None
     }
 
     /// Poll the write worker; returns the outcome when it arrives.
     pub fn poll_writes_result(&mut self) -> Option<WriteOutcome> {
-        if !self.writes_pending {
-            return None;
-        }
-        let Some(rx) = &self.writes_rx else { return None };
-        match rx.try_recv() {
-            Ok(wo) => {
-                self.writes_pending = false;
-                self.writes_rx = None;
-                Some(wo)
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.writes_pending = false;
-                self.writes_rx = None;
+        match self.writes_worker.poll() {
+            Poll::Ready(wo) => Some(wo),
+            Poll::Disconnected => {
                 self.api_warnings
                     .push("Hardcover write worker stopped unexpectedly; no writes were applied".to_string());
                 Some(WriteOutcome::default())
             }
+            Poll::Pending => None,
         }
     }
 
     /// Cooperative cancel: the in-flight write finishes, the rest are skipped.
     pub fn cancel_writes(&mut self) {
-        if let Some(c) = &self.writes_cancel {
+        if let Some(c) = &self.writes_worker.cancel {
             c.store(true, Ordering::Relaxed);
         }
     }
@@ -498,10 +740,10 @@ impl Run {
         ));
         let added = wo.added_sg_indices();
         self.api_warnings.extend(wo.warnings);
-        self.pending_skip.extend(added);
-        self.writes_progress = None;
-        self.writes_current = None;
-        self.writes_cancel = None;
+        self.extend_skip(added);
+        self.writes_worker.progress = None;
+        self.writes_worker.current = None;
+        self.writes_worker.cancel = None;
     }
 
     /// Clear all run data (going back to file selection).
@@ -519,17 +761,11 @@ impl Run {
         self.plan = Plan::default();
         self.write_summary = None;
         self.api_ran = false;
-        self.api_pending = false;
-        self.api_rx = None;
-        self.api_progress = None;
+        self.api_worker.reset();
         self.pending_skip.clear();
         self.export_rows.clear();
         self.output_file = None;
-        self.writes_pending = false;
-        self.writes_rx = None;
-        self.writes_progress = None;
-        self.writes_current = None;
-        self.writes_cancel = None;
+        self.writes_worker.reset();
         self.writes_deselected = 0;
     }
 }

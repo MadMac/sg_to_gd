@@ -105,22 +105,13 @@ fn draw_applying_writes(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    let (done, total) = app.run
-        .writes_progress
-        .as_ref()
-        .map(|p| p.snapshot())
-        .map(|(d, t, _r)| (d, t))
-        .unwrap_or((0, 0));
+    let (done, total) = app.run.writes_progress_snapshot();
     let header = Paragraph::new(format!("Applying changes… {}/{}", done, total))
         .style(Style::new().fg(Color::Green).bold())
         .alignment(Alignment::Center);
     f.render_widget(header, vertical[0]);
 
-    let current = app.run
-        .writes_current
-        .as_ref()
-        .map(|c| c.lock().unwrap().clone())
-        .unwrap_or_default();
+    let current = app.run.writes_current_snapshot();
     let current_para = Paragraph::new(if current.is_empty() {
         String::new()
     } else {
@@ -136,8 +127,9 @@ fn draw_applying_writes(f: &mut Frame, app: &App, area: Rect) {
         .alignment(Alignment::Center);
     f.render_widget(note, vertical[2]);
 
-    let warnings: Vec<Line> = app.run
-        .api_warnings
+    let warnings: Vec<Line> = app
+        .run
+        .api_warnings()
         .iter()
         .take(5)
         .map(|w| Line::from(Span::raw(format!("Warning: {}", truncate_str(w, 140))).fg(Color::Yellow)))
@@ -176,7 +168,7 @@ fn draw_plan_preview(f: &mut Frame, app: &App, area: Rect) {
         ])
         .split(inner);
 
-    let header = if app.run.writes_enabled {
+    let header = if app.run.writes_enabled() {
         Paragraph::new(format!(
             "{} planned change(s) for your Hardcover shelf — nothing has been applied yet",
             app.selected_planned_actions().len()
@@ -204,7 +196,7 @@ fn draw_plan_preview(f: &mut Frame, app: &App, area: Rect) {
         } else {
             " — new Want to Read entry on the Storygraph edition"
         };
-        lines.push(Line::from(Span::raw(format!("• {}: {}{}", title, a.describe_short(), note))).fg(color));
+        lines.push(Line::from(Span::raw(format!("• {}: {}{}", title, a.describe(false), note))).fg(color));
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::raw(
@@ -421,14 +413,14 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
         .split(inner);
     
     // Summary
-    let selected_count = app.run.export_rows.iter().filter(|r| r.selected).count();
+    let selected_count = app.run.export_rows().iter().filter(|r| r.selected).count();
     let mode_text = match app.target {
         Target::Goodreads => "to Goodreads",
         Target::Hardcover => "to Hardcover",
     };
     let summary = Paragraph::new(format!(
         "Found {} books to export {} ({} selected)",
-        app.run.export_rows.len(),
+        app.run.export_rows().len(),
         mode_text,
         selected_count
     ))
@@ -438,7 +430,7 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(summary, vertical[0]);
     
     // Output file
-    if let Some(ref output) = app.run.output_file {
+    if let Some(output) = app.run.output_file() {
         let output_para = Paragraph::new(format!("Output: {}", output))
             .style(Style::new().fg(Color::Cyan))
             .alignment(Alignment::Center);
@@ -463,7 +455,7 @@ fn draw_results(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_book_list(f: &mut Frame, app: &App, area: Rect) {
-    if app.run.export_rows.is_empty() {
+    if app.run.export_rows().is_empty() {
         let no_books = Paragraph::new("No books to export")
             .style(Style::new().fg(Color::Yellow))
             .alignment(Alignment::Center);
@@ -478,7 +470,7 @@ fn draw_book_list(f: &mut Frame, app: &App, area: Rect) {
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
     
-    let items: Vec<ListItem> = app.run.export_rows
+    let items: Vec<ListItem> = app.run.export_rows()
         .iter()
         .enumerate()
         .map(|(i, row)| {
@@ -540,7 +532,7 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     
     let total_matches = app.review_total();
     let current_idx = app.current_match_index;
-    let fuzzy_len = app.run.fuzzy_matches.len();
+    let fuzzy_len = app.run.fuzzy_matches().len();
 
     // API review items (shelf hits, planned adds) come after the fuzzy matches
     if current_idx >= fuzzy_len {
@@ -556,8 +548,8 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     
-    let current_match = &app.run.fuzzy_matches[current_idx];
-    let sg_row = &app.run.storygraph_rows[current_match.storygraph_index];
+    let current_match = &app.run.fuzzy_matches()[current_idx];
+    let sg_row = &app.run.storygraph_rows()[current_match.storygraph_index];
     
     let sg_title = sg_row.title.as_deref().unwrap_or("Unknown Title");
     let sg_author = sg_row.author.as_deref().unwrap_or("Unknown Author");
@@ -565,7 +557,7 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     // Get target row based on mode
     let (target_label, target_color, target_title, target_author, target_isbn, target_isbn13) = match app.target {
         Target::Goodreads => {
-            let gd_row = &app.run.goodreads_rows[current_match.target_index];
+            let gd_row = &app.run.goodreads_rows()[current_match.target_index];
             (
                 "Goodreads Book",
                 Color::Magenta,
@@ -576,7 +568,7 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
             )
         }
         Target::Hardcover => {
-            let hc_row = &app.run.hardcover_rows[current_match.target_index];
+            let hc_row = &app.run.hardcover_rows()[current_match.target_index];
             (
                 "Hardcover Book",
                 Color::Yellow,
@@ -669,10 +661,7 @@ fn draw_duplicate_review(f: &mut Frame, app: &App, area: Rect) {
     .alignment(Alignment::Center);
     f.render_widget(progress_text, vertical[3]);
     
-    let kept = app.run.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count()
-        + app.run.api_verdicts.values().filter(|r| **r == DuplicateResolution::KeepBoth).count();
-    let skipped = app.run.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count()
-        + app.run.api_verdicts.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count();
+    let (kept, skipped) = app.run.decided_counts();
     let decided_text = Paragraph::new(format!(
         "Decided: {} kept, {} skipped",
         kept, skipped,
@@ -692,7 +681,7 @@ fn plan_lines(app: &App, r: &crate::resolve::ApiResolution) -> Vec<Line<'static>
             let selected = app.plan_action_selected(r.sg_index, j, a);
             let mark = if selected { "[x]" } else { "[ ]" };
             let color = if a.is_delete() { Color::Red } else { Color::Green };
-            Line::from(Span::raw(format!("{} {}", mark, a.describe())).fg(color))
+            Line::from(Span::raw(format!("{} {}", mark, a.describe(true))).fg(color))
         })
         .collect()
 }
@@ -728,9 +717,10 @@ fn draw_api_review_item(
         .split(inner);
 
     let item = &app.api_review_items()[current_idx - fuzzy_len];
-    let sg_row = &app.run.storygraph_rows[item.sg_index];
-    let verdict = app.run
-        .api_verdicts
+    let sg_row = &app.run.storygraph_rows()[item.sg_index];
+    let verdict = app
+        .run
+        .api_verdicts()
         .get(&(current_idx - fuzzy_len))
         .copied()
         .unwrap_or(item.suggestion);
@@ -794,10 +784,7 @@ fn draw_api_review_item(
     .alignment(Alignment::Center);
     f.render_widget(progress_text, vertical[3]);
 
-    let kept = app.run.resolutions.values().filter(|r| **r == DuplicateResolution::KeepBoth).count()
-        + app.run.api_verdicts.values().filter(|r| **r == DuplicateResolution::KeepBoth).count();
-    let skipped = app.run.resolutions.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count()
-        + app.run.api_verdicts.values().filter(|r| **r == DuplicateResolution::SkipStorygraph).count();
+    let (kept, skipped) = app.run.decided_counts();
     let decided_text = Paragraph::new(format!("Decided: {} kept, {} skipped", kept, skipped))
         .style(Style::new().fg(Color::Gray))
         .alignment(Alignment::Center);
@@ -847,23 +834,25 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
         }
         .to_string(),
         AppStatus::LoadingStorygraph => "Loading Storygraph...".to_string(),
-        AppStatus::ResolvingApi => match &app.run.api_progress {
-            Some(p) => {
-                let (done, total, reqs) = p.snapshot();
+        AppStatus::ResolvingApi => {
+            let (done, total, reqs) = app.run.api_progress_snapshot();
+            if total > 0 {
                 format!(
                     "Resolving via Hardcover API... {}/{} ISBNs checked ({} requests)",
                     done, total, reqs
                 )
+            } else {
+                "Resolving via Hardcover API...".to_string()
             }
-            None => "Resolving via Hardcover API...".to_string(),
-        },
-        AppStatus::ApplyingWrites => match &app.run.writes_progress {
-            Some(p) => {
-                let (done, total, _reqs) = p.snapshot();
+        }
+        AppStatus::ApplyingWrites => {
+            let (done, total) = app.run.writes_progress_snapshot();
+            if total > 0 {
                 format!("Applying changes... {}/{}", done, total)
+            } else {
+                "Applying changes...".to_string()
             }
-            None => "Applying changes...".to_string(),
-        },
+        }
         AppStatus::Complete => "Complete".to_string(),
         AppStatus::Error(_) => "Error".to_string(),
     };
@@ -871,7 +860,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     let key_hints = match app.screen {
         Screen::ModeSelection => "↑/↓: Navigate | Enter: Select | Esc: Quit".to_string(),
         Screen::FileSelection => {
-            if app.run.api_pending {
+            if app.run.api_pending() {
                 "Resolving via Hardcover API... | q: Quit".to_string()
             } else {
                 let active_text = match app.active_selection {
@@ -884,9 +873,9 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
                 let api_hint = if app.target == Target::Hardcover {
                     format!(
                         " | t: API {} | w: writes {} | d: dedup {}",
-                        on_off(app.run.api_enabled),
-                        on_off(app.run.writes_enabled),
-                        on_off(app.run.dedup_enabled)
+                        on_off(app.run.api_enabled()),
+                        on_off(app.run.writes_enabled()),
+                        on_off(app.run.dedup_enabled())
                     )
                 } else {
                     String::new()
@@ -902,14 +891,15 @@ fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
     };
     
     // Surface API fallback warnings (e.g. missing token/scope, rate limited)
-    let warning = app.run
-        .api_warnings
+    let warning = app
+        .run
+        .api_warnings()
         .first()
         .map(|w| format!(" API warning: {} ", truncate_str(w, 120)))
         .unwrap_or_default();
-    let write_note = app.run
-        .write_summary
-        .as_ref()
+    let write_note = app
+        .run
+        .write_summary()
         .map(|s| format!(" {} ", s))
         .unwrap_or_default();
     let status_span = Span::raw(format!(" {}{}{} ", status_text, warning, write_note))

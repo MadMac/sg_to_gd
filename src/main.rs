@@ -110,18 +110,14 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     run.load()?;
     let output_filename = generate_output_filename_with_mode(opts.target);
 
-    match opts.target {
-        Target::Goodreads => {
-            run.export_with_skip();
-            run.save_export()?;
-            println!("Exported {} books to {}", run.export_rows.len(), output_filename);
-        }
+    let mut all_writes_failed = false;
+    let exported = match opts.target {
+        Target::Goodreads => run.export()?,
         Target::Hardcover => {
             // API fallback: resolve ISBN misses against the Hardcover API when a
             // token is present and --no-api was not passed; then apply the opt-in
             // writes (edition switch always, dedup only with --dedup) unless
             // --no-write was passed.
-            let mut all_writes_failed = false;
             if !opts.no_api {
                 match hardcover_api::load_api_token() {
                     Ok(token) => {
@@ -158,8 +154,8 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                                 allow_adds: opts.add_via_api,
                             };
                             let mut write_outcome: Option<plan::WriteOutcome> = None;
-                            if run.plan.has_selected_actions(&plan_opts) {
-                                let wo = run.plan.apply(&api, &plan_opts);
+                            if run.plan().has_selected_actions(&plan_opts) {
+                                let wo = run.plan().apply(&api, &plan_opts);
                                 for w in &wo.warnings {
                                     eprintln!("Warning: {}", w);
                                 }
@@ -193,11 +189,11 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                                 println!("Audit log written to {}", path);
                             }
 
-                            run.pending_skip = outcome.skip_sg_indices.clone();
+                            run.extend_skip(outcome.skip_sg_indices.clone());
                             // Rows successfully added via the API stay out of the
                             // CSV export; failed adds remain in it as fallback.
                             if let Some(wo) = &write_outcome {
-                                run.pending_skip.extend(wo.added_sg_indices());
+                                run.extend_skip(wo.added_sg_indices());
                             }
                         }
                     }
@@ -207,16 +203,15 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            run.export_with_skip();
-            run.save_export()?;
-            println!("Exported {} books to {}", run.export_rows.len(), output_filename);
-            // The export is never blocked by write failures; exit non-zero only
-            // when writes were requested and every single one failed.
-            if all_writes_failed {
-                eprintln!("All requested API writes failed; the CSV export was still written.");
-                std::process::exit(1);
-            }
+            run.export()?
         }
+    };
+    println!("Exported {} books to {}", exported, output_filename);
+    // The export is never blocked by write failures; exit non-zero only
+    // when writes were requested and every single one failed.
+    if all_writes_failed {
+        eprintln!("All requested API writes failed; the CSV export was still written.");
+        std::process::exit(1);
     }
 
     Ok(())
