@@ -193,12 +193,13 @@ fn draw_plan_preview(f: &mut Frame, app: &App, area: Rect) {
     // Short, link-free action text (full links stay in the audit log) with
     // wrapping, so no row is ever cut off horizontally; ↑/↓ scrolls the list.
     let mut lines: Vec<Line> = Vec::new();
-    for (r, _j, a) in app.selected_planned_actions() {
-        let title = r.title.clone().unwrap_or_else(|| r.isbn.clone());
+    for pa in app.selected_planned_actions() {
+        let title = if pa.title.is_empty() { pa.isbn.clone() } else { pa.title.clone() };
+        let a = &pa.action;
         let color = if a.is_delete() { Color::Red } else { Color::Green };
         let note = if a.is_delete() {
             " — irreversible for this row: rating/review/progress lost, journal survives"
-        } else if matches!(a, crate::resolve::PlanAction::SwitchEdition { .. }) {
+        } else if matches!(a, crate::plan::PlanAction::SwitchEdition { .. }) {
             " — status, rating and review are kept"
         } else {
             " — new Want to Read entry on the Storygraph edition"

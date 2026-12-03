@@ -57,7 +57,7 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         KeyCode::Char('d') => {
             match app.screen {
                 Screen::FileSelection => app.toggle_dedup(),
-                Screen::DuplicateReview => app.toggle_plan_actions(crate::resolve::PlanKind::Delete),
+                Screen::DuplicateReview => app.toggle_plan_actions(crate::plan::PlanKind::Delete),
                 _ => {}
             }
         }
@@ -68,12 +68,12 @@ pub fn handle_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Char('e') => {
             if app.screen == Screen::DuplicateReview {
-                app.toggle_plan_actions(crate::resolve::PlanKind::Switch);
+                app.toggle_plan_actions(crate::plan::PlanKind::Switch);
             }
         }
         KeyCode::Char('x') => {
             if app.screen == Screen::DuplicateReview {
-                app.toggle_plan_actions(crate::resolve::PlanKind::Add);
+                app.toggle_plan_actions(crate::plan::PlanKind::Add);
             }
         }
         KeyCode::Char('?') => {

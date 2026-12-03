@@ -1,4 +1,5 @@
 use sg_to_gd::app::*;
+use sg_to_gd::plan::*;
 use sg_to_gd::resolve::*;
 use sg_to_gd::utils::*;
 use std::fs;
@@ -622,7 +623,7 @@ fn hardcover_app_with_shelf_hit() -> App {
         },
     ];
     app.storygraph_raw_indices = vec![0, 1];
-    app.api_resolutions = vec![shelf_hit_resolution(1, "2222222222")];
+    app.set_api_resolutions(vec![shelf_hit_resolution(1, "2222222222")]);
     app.api_verdicts.insert(0, DuplicateResolution::SkipStorygraph);
     app
 }
@@ -861,7 +862,7 @@ fn drive_writes(app: &mut App) {
 
 fn app_with_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = hardcover_app_with_shelf_hit();
-    app.api_resolutions = vec![shelf_hit_resolution_with_plan(1, "2222222222")];
+    app.set_api_resolutions(vec![shelf_hit_resolution_with_plan(1, "2222222222")]);
     app.api_ran = true;
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
@@ -1004,7 +1005,7 @@ fn catalog_hit_resolution_with_add(sg_index: usize, isbn: &str) -> ApiResolution
 
 fn app_with_add_plan() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let mut app = hardcover_app_with_shelf_hit();
-    app.api_resolutions = vec![catalog_hit_resolution_with_add(1, "2222222222")];
+    app.set_api_resolutions(vec![catalog_hit_resolution_with_add(1, "2222222222")]);
     app.api_ran = true;
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
@@ -1042,7 +1043,8 @@ fn test_apply_resolutions_adds_via_api_and_excludes_from_export() {
 #[test]
 fn test_apply_resolutions_add_toggled_off_keeps_row_in_export() {
     let (mut app, rec) = app_with_add_plan();
-    app.plan_verdicts.insert(PlanKey { sg_index: 1, action_idx: 0 }, false); // user opts out
+    let add_action = app.api_resolutions.iter().find(|r| r.sg_index == 1).unwrap().plan[0].clone();
+    app.plan.toggle_action(1, 0, &add_action); // user opts out
     app.apply_resolutions_and_continue();
     assert!(rec.lock().unwrap().is_empty(), "no insert when the add is deselected");
     assert!(app.write_summary.is_none());
@@ -1076,7 +1078,7 @@ fn app_with_add_and_shelf_hit(add_first: bool) -> (App, std::sync::Arc<std::sync
     // catalog hit with a planned add. Review order is chosen by the caller.
     let add = catalog_hit_resolution_with_add(2, "3333333333");
     let shelf = shelf_hit_resolution(1, "2222222222");
-    app.api_resolutions = if add_first { vec![add, shelf] } else { vec![shelf, add] };
+    app.set_api_resolutions(if add_first { vec![add, shelf] } else { vec![shelf, add] });
     app.api_ran = true;
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());
@@ -1165,12 +1167,12 @@ fn test_apply_resolutions_mixed_fuzzy_adds_shelf_hits_each_row_gets_own_verdict(
     if let PlanAction::Add { book_id, .. } = &mut add_six.plan[0] {
         *book_id = 43; // a different Book, so both inserts go through
     }
-    app.api_resolutions = vec![
+    app.set_api_resolutions(vec![
         catalog_hit_resolution_with_add(2, "3333333333"),
         shelf_hit_resolution(1, "2222222222"),
         add_six,
         shelf_hit_resolution(3, "4444444444"),
-    ];
+    ]);
     app.api_ran = true;
     let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = start_write_fake_hardcover(record.clone());

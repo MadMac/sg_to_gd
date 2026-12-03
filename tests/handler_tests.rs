@@ -1,6 +1,7 @@
 use sg_to_gd::app::*;
 use sg_to_gd::handler::*;
 use crossterm::event::KeyCode;
+use sg_to_gd::plan::*;
 use sg_to_gd::utils::*;
 
 mod common;
@@ -468,7 +469,7 @@ fn test_handle_key_e_and_d_toggle_plan_actions_on_review() {
     let mut app = create_test_app();
     app.target = Target::Hardcover;
     app.screen = Screen::DuplicateReview;
-    app.api_resolutions = vec![ApiResolution {
+    app.set_api_resolutions(vec![ApiResolution {
         sg_index: 0,
         isbn: "2222222222".to_string(),
         title: Some("Book Two".to_string()),
@@ -486,13 +487,13 @@ fn test_handle_key_e_and_d_toggle_plan_actions_on_review() {
             PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "t".to_string() },
             PlanAction::DeleteDuplicate { user_book_id: 8, edition_id: 100 },
         ],
-    }];
+    }]);
     app.current_match_index = 0;
     // defaults: switch and delete both on (dedup is default-on)
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 1 }) == Some(&false), "d toggles the delete off");
+    assert!(!app.plan.action_selected(0, 1, &app.api_resolutions[0].plan[1]), "d toggles the delete off");
     handle_key(&mut app, KeyCode::Char('e'));
-    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "e toggles the switch off");
+    assert!(!app.plan.action_selected(0, 0, &app.api_resolutions[0].plan[0]), "e toggles the switch off");
 }
 
 #[test]
@@ -501,7 +502,7 @@ fn test_handle_key_e_d_ignored_outside_review() {
     app.screen = Screen::FileSelection;
     handle_key(&mut app, KeyCode::Char('e'));
     handle_key(&mut app, KeyCode::Char('d'));
-    assert!(app.plan_verdicts.is_empty());
+    assert!(app.plan.is_empty());
 }
 
 #[test]
@@ -510,7 +511,7 @@ fn test_handle_key_x_toggles_add_action_on_review() {
     let mut app = create_test_app();
     app.target = Target::Hardcover;
     app.screen = Screen::DuplicateReview;
-    app.api_resolutions = vec![ApiResolution {
+    app.set_api_resolutions(vec![ApiResolution {
         sg_index: 0,
         isbn: "2222222222".to_string(),
         title: Some("Book Two".to_string()),
@@ -525,13 +526,13 @@ fn test_handle_key_x_toggles_add_action_on_review() {
         shelf_status_id: None,
         link: None,
         plan: vec![PlanAction::Add { book_id: 42, edition_id: 200, label: "t".to_string() }],
-    }];
+    }]);
     app.current_match_index = 0;
     // adds are pre-selected by default
     let plan = app.api_resolutions[0].plan.clone();
     assert!(app.plan_action_selected(0, 0, &plan[0]));
     handle_key(&mut app, KeyCode::Char('x'));
-    assert!(app.plan_verdicts.get(&PlanKey { sg_index: 0, action_idx: 0 }) == Some(&false), "x toggles the add off");
+    assert!(!app.plan.action_selected(0, 0, &app.api_resolutions[0].plan[0]), "x toggles the add off");
 }
 
 // ============================================================================
@@ -572,7 +573,7 @@ fn test_handle_key_preview_confirm_and_back() {
     app.target = Target::Hardcover;
     app.screen = Screen::PlanPreview;
     app.api_ran = true;
-    app.api_resolutions = vec![ApiResolution {
+    app.set_api_resolutions(vec![ApiResolution {
         sg_index: 0,
         isbn: "2222222222".to_string(),
         title: Some("Book Two".to_string()),
@@ -587,7 +588,7 @@ fn test_handle_key_preview_confirm_and_back() {
         shelf_status_id: Some(3),
         link: None,
         plan: vec![PlanAction::SwitchEdition { user_book_id: 7, from_edition_id: 100, to_edition_id: 200, to_label: "t".to_string() }],
-    }];
+    }]);
     app.storygraph_rows = vec![StorygraphRow {
         isbn: "2222222222".to_string(),
         read_status: "to-read".to_string(),
@@ -679,7 +680,7 @@ fn test_handle_key_up_down_scrolls_plan_preview() {
         link: None,
         plan: vec![PlanAction::Add { book_id: 100 + i as i64, edition_id: 200, label: "l".to_string() }],
     };
-    app.api_resolutions = vec![mk(0), mk(1), mk(2)];
+    app.set_api_resolutions(vec![mk(0), mk(1), mk(2)]);
     assert_eq!(app.preview_scroll, 0);
     handle_key(&mut app, KeyCode::Down);
     handle_key(&mut app, KeyCode::Down);

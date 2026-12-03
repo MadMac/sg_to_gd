@@ -12,6 +12,7 @@ use utils::Target;
 mod app;
 mod handler;
 mod hardcover_api;
+mod plan;
 mod resolve;
 mod ui;
 mod utils;
@@ -162,10 +163,15 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             // destructive duplicate deletions need --dedup; adds need
                             // --add-via-api; --no-write disables all mutations.
                             let total_actions: usize = outcome.resolutions.iter().map(|r| r.plan.len()).sum();
-                            let planned = resolve::collect_planned_actions(&outcome, !opts.no_write, opts.dedup, opts.add_via_api);
-                            let mut write_outcome: Option<resolve::WriteOutcome> = None;
-                            if !planned.is_empty() {
-                                let wo = resolve::apply_writes(&api, &planned);
+                            let plan = plan::Plan::build(&outcome.resolutions);
+                            let plan_opts = plan::PlanOptions {
+                                writes_enabled: !opts.no_write,
+                                allow_deletes: opts.dedup,
+                                allow_adds: opts.add_via_api,
+                            };
+                            let mut write_outcome: Option<plan::WriteOutcome> = None;
+                            if plan.has_selected_actions(&plan_opts) {
+                                let wo = plan.apply(&api, &plan_opts);
                                 for w in &wo.warnings {
                                     eprintln!("Warning: {}", w);
                                 }
@@ -191,11 +197,11 @@ fn cli_mode(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(path) = &opts.audit_log
                                 && (!outcome.resolutions.is_empty() || write_outcome.is_some())
                             {
-                                let mut rows = resolve::audit_rows(&outcome);
+                                let mut rows = plan::audit_rows(&outcome);
                                 if let Some(wo) = &write_outcome {
-                                    rows.extend(resolve::write_audit_rows(wo));
+                                    rows.extend(plan::write_audit_rows(wo));
                                 }
-                                resolve::save_audit_rows(&rows, path)?;
+                                plan::save_audit_rows(&rows, path)?;
                                 println!("Audit log written to {}", path);
                             }
 

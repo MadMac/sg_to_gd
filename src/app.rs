@@ -1,12 +1,5 @@
-use crate::resolve::{ApiResolution, PlanAction, PlanKind, ResolutionKind};
-
-/// Key into `App::plan_verdicts`: which Storygraph row and which of its planned
-/// write actions the verdict applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PlanKey {
-    pub sg_index: usize,
-    pub action_idx: usize,
-}
+use crate::plan::{Plan, PlanAction, PlanKind, PlanOptions, PlannedAction, WriteOutcome};
+use crate::resolve::{ApiResolution, ResolutionKind};
 use crate::utils::{ExportRow, FuzzyMatch, GoodreadsRow, HardcoverRow, StorygraphRow, StorygraphCsv, Target, DuplicateResolution, get_csv_files_in_directory, find_missing_books, find_hardcover_missing_books, find_fuzzy_matches, generate_output_filename_with_mode, get_goodreads_rows, get_hardcover_rows, get_storygraph_rows_with_indices, save_export, save_hardcover_export, selected_source_indices, validate_file};
 use std::collections::{HashMap, HashSet};
 use ratatui::widgets::ListState;
@@ -113,9 +106,8 @@ pub struct App {
     /// Verdicts for API shelf-hit review items, keyed by their index in the
     /// shelf-hit list (virtual review index minus fuzzy_matches.len()).
     pub api_verdicts: HashMap<usize, DuplicateResolution>,
-    /// Write-plan toggles keyed by PlanKey; absent = default (switches selected,
-    /// deletes unselected).
-    pub plan_verdicts: HashMap<PlanKey, bool>,
+    /// The Plan for this run: planned writes plus per-action verdicts.
+    pub plan: Plan,
     /// One-line summary of the applied writes, shown in the status bar.
     pub write_summary: Option<String>,
     /// Test seam: (token, endpoint) used instead of env/.env + default endpoint.
@@ -145,7 +137,7 @@ pub struct App {
     // confirming the preview spawns a thread that applies the selected writes
     // sequentially; the main loop polls the channel so rendering never blocks.
     pub writes_pending: bool,
-    pub writes_rx: Option<std::sync::mpsc::Receiver<crate::resolve::WriteOutcome>>,
+    pub writes_rx: Option<std::sync::mpsc::Receiver<WriteOutcome>>,
     /// Live progress counters for the ApplyingWrites screen (done/total).
     pub writes_progress: Option<Arc<ApiProgress>>,
     /// Short description of the action currently in flight.
@@ -196,7 +188,7 @@ impl Default for App {
             api_resolutions: Vec::new(),
             api_warnings: Vec::new(),
             api_verdicts: HashMap::new(),
-            plan_verdicts: HashMap::new(),
+            plan: Plan::default(),
             write_summary: None,
             api_override: None,
             api_pending: false,
@@ -416,7 +408,7 @@ impl App {
         self.api_resolutions.clear();
         self.api_warnings.clear();
         self.api_verdicts.clear();
-        self.plan_verdicts.clear();
+        self.plan = Plan::default();
         self.write_summary = None;
         self.resolutions.clear();
         self.api_pending = false;
@@ -496,9 +488,17 @@ impl App {
         }
     }
 
+    /// Set the API resolutions and rebuild the Plan from them (test seam).
+    #[allow(dead_code)]
+    pub fn set_api_resolutions(&mut self, resolutions: Vec<ApiResolution>) {
+        self.plan = Plan::build(&resolutions);
+        self.api_resolutions = resolutions;
+    }
+
     /// Store an API outcome and pre-seed review suggestions from it.
     fn apply_api_outcome(&mut self, outcome: crate::resolve::ResolveOutcome) {
         self.api_warnings = outcome.warnings;
+        self.plan = Plan::build(&outcome.resolutions);
         self.api_resolutions = outcome.resolutions;
         self.api_ran = true;
         // Pre-seed fuzzy match resolutions from API suggestions
@@ -586,29 +586,24 @@ impl App {
 
     /// Whether a planned write action is selected (default: switches yes, deletes no).
     pub fn plan_action_selected(&self, sg_index: usize, action_idx: usize, action: &PlanAction) -> bool {
-        self.plan_verdicts
-            .get(&PlanKey { sg_index, action_idx })
-            .copied()
-            .unwrap_or_else(|| action.default_selected())
+        self.plan.action_selected(sg_index, action_idx, action)
+    }
+
+    /// Run-level gates for the plan: writes opt-out, dedup opt-out (adds are
+    /// always allowed in the TUI).
+    fn plan_options(&self) -> PlanOptions {
+        PlanOptions {
+            writes_enabled: self.writes_enabled,
+            allow_deletes: self.dedup_enabled,
+            allow_adds: true,
+        }
     }
 
     /// Toggle all plan actions of the current review item of the given kind
     /// (switch / delete / add).
     pub fn toggle_plan_actions(&mut self, kind: PlanKind) {
         let Some(r) = self.current_item_resolution() else { return };
-        let sg_index = r.sg_index;
-        let plan: Vec<(PlanKind, bool)> = r
-            .plan
-            .iter()
-            .map(|a| (a.kind(), a.default_selected()))
-            .collect();
-        for (j, (k, def)) in plan.into_iter().enumerate() {
-            if k == kind {
-                let key = PlanKey { sg_index, action_idx: j };
-                let cur = self.plan_verdicts.get(&key).copied().unwrap_or(def);
-                self.plan_verdicts.insert(key, !cur);
-            }
-        }
+        self.plan.toggle_kind(r.sg_index, kind);
     }
 
     /// Build an API client from the test override or the env/.env token.
@@ -699,7 +694,7 @@ impl App {
             self.api_resolutions.clear();
             self.api_warnings.clear();
             self.api_verdicts.clear();
-            self.plan_verdicts.clear();
+            self.plan = Plan::default();
             self.write_summary = None;
             self.api_ran = false;
             self.api_pending = false;
@@ -804,32 +799,17 @@ impl App {
         self.apply_resolutions_and_continue();
     }
 
-    /// Every planned write action that is selected and enabled (the same set
-    /// `plan_confirmed_writes` turns into worker actions): deletes require
-    /// `dedup_enabled`, all writes require `writes_enabled`.
-    pub fn selected_planned_actions(&self) -> Vec<(&ApiResolution, usize, &PlanAction)> {
-        if self.target != Target::Hardcover || !self.api_ran || !self.writes_enabled {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for r in &self.api_resolutions {
-            for (j, a) in r.plan.iter().enumerate() {
-                if a.is_delete() && !self.dedup_enabled {
-                    continue;
-                }
-                if self.plan_action_selected(r.sg_index, j, a) {
-                    out.push((r, j, a));
-                }
-            }
-        }
-        out
+    /// Every planned write action that is selected and enabled under the current
+    /// run options (writes opt-out, dedup opt-out).
+    pub fn selected_planned_actions(&self) -> Vec<PlannedAction> {
+        self.plan.selected_actions(&self.plan_options())
     }
 
     /// True when at least one planned write action is selected and enabled —
     /// only then does the run stop at the plan-preview screen for explicit
     /// confirmation before anything is applied.
     pub fn has_selected_planned_actions(&self) -> bool {
-        !self.selected_planned_actions().is_empty()
+        self.plan.has_selected_actions(&self.plan_options())
     }
 
     /// Leave the review: compute the export skip list, then either show the
@@ -880,52 +860,19 @@ impl App {
         }
     }
 
-    /// Plan the selected writes (no mutation): returns the actions to apply and
-    /// how many applicable actions the user deselected. The review
-    /// recommendation and the export verdict are one decision, so there is no
-    /// verdict gate here; destructive deletes additionally require the global
-    /// `dedup_enabled` opt-out to be on (default).
-    fn plan_confirmed_writes(&self) -> (Vec<crate::resolve::PlannedAction>, usize) {
-        if self.target != Target::Hardcover || !self.api_ran || !self.writes_enabled {
-            return (Vec::new(), 0);
-        }
-        let selected = self.selected_planned_actions();
-        let mut deselected = 0usize;
-        for r in &self.api_resolutions {
-            for (j, a) in r.plan.iter().enumerate() {
-                if a.is_delete() && !self.dedup_enabled {
-                    continue;
-                }
-                if !self.plan_action_selected(r.sg_index, j, a) {
-                    deselected += 1;
-                }
-            }
-        }
-        let actions = selected
-            .into_iter()
-            .map(|(r, _j, a)| crate::resolve::PlannedAction {
-                sg_index: r.sg_index,
-                title: r.title.clone().unwrap_or_default(),
-                isbn: r.isbn.clone(),
-                action: a.clone(),
-            })
-            .collect();
-        (actions, deselected)
-    }
-
     /// Confirm the plan preview: apply the selected writes on a worker thread
     /// (so the UI never freezes) and show the ApplyingWrites progress screen.
     /// Destructive deletes only ever run through this explicit confirmation.
     /// Without an API client or without actions, finishes synchronously.
     pub fn confirm_plan_preview(&mut self) {
-        let (actions, deselected) = self.plan_confirmed_writes();
+        let deselected = self.plan.deselected_count(&self.plan_options());
         self.writes_deselected = deselected;
         let Some(api) = self.make_api_client() else {
-            self.complete_writes(crate::resolve::WriteOutcome::default());
+            self.complete_writes(WriteOutcome::default());
             return;
         };
-        if actions.is_empty() {
-            self.complete_writes(crate::resolve::WriteOutcome::default());
+        if !self.plan.has_selected_actions(&self.plan_options()) {
+            self.complete_writes(WriteOutcome::default());
             return;
         }
         let progress = Arc::new(ApiProgress::default());
@@ -935,10 +882,12 @@ impl App {
         let p = Arc::clone(&progress);
         let c = Arc::clone(&current);
         let x = Arc::clone(&cancel);
+        let plan = self.plan.clone();
+        let opts = self.plan_options();
         std::thread::spawn(move || {
-            let outcome = crate::resolve::apply_writes_with_progress(
+            let outcome = plan.apply_with_progress(
                 &api,
-                &actions,
+                &opts,
                 &|done, total, cur| {
                     p.done.store(done, Ordering::Relaxed);
                     p.total.store(total, Ordering::Relaxed);
@@ -976,7 +925,7 @@ impl App {
                 self.writes_rx = None;
                 self.api_warnings
                     .push("Hardcover write worker stopped unexpectedly; no writes were applied".to_string());
-                self.complete_writes(crate::resolve::WriteOutcome::default());
+                self.complete_writes(WriteOutcome::default());
             }
         }
     }
@@ -990,7 +939,7 @@ impl App {
 
     /// Store the write outcome (summary + warnings), add API-added rows to the
     /// export skip list, and build the results screen.
-    fn complete_writes(&mut self, wo: crate::resolve::WriteOutcome) {
+    fn complete_writes(&mut self, wo: WriteOutcome) {
         let adds = wo.results.iter().filter(|r| r.ok && r.action.is_add()).count();
         self.write_summary = Some(format!(
             "Writes: {} applied ({} added via API), {} failed, {} skipped",
@@ -1036,7 +985,7 @@ impl App {
         self.fuzzy_matches.clear();
         self.resolutions.clear();
         self.api_verdicts.clear();
-        self.plan_verdicts.clear();
+        self.plan = Plan::default();
         self.pending_skip.clear();
         self.preview_scroll = 0;
         self.current_match_index = 0;
